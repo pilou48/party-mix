@@ -10,16 +10,16 @@ window.PartyBoard = (() => {
 
   /* ---------- Cases spéciales par couleur (cahier des charges §4) ---------- */
   const SPECIAL_TILES = {
-    red:       { bonus: [4, 12], event: 8, trap: 16 },
-    orange:    { bonus: [4, 11], event: 8, trap: 15 },
-    yellow:    { bonus: [4, 12], event: 8, trap: 16 },
-    olive:     { bonus: [3, 11], event: 7, trap: 15 },
-    darkgreen: { bonus: [3, 11], event: 7, trap: 15 },
-    cyan:      { bonus: [4, 12], event: 8, trap: 16 },
-    darkblue:  { bonus: [3, 11], event: 7, trap: 15 },
-    purple:    { bonus: [4, 12], event: 8, trap: 16 },
-    magenta:   { bonus: [7, 15], event: 11, trap: 3 },
-    pink:      { bonus: [3, 11], event: 7, trap: 15 }
+    red:       { bonus: [4, 12], event: 8,  trap: 16 },
+    orange:    { bonus: [4, 11], event: 8,  trap: 15 },
+    yellow:    { bonus: [4, 12], event: 8,  trap: 16 },
+    olive:     { bonus: [3, 11], event: 7,  trap: 15 },
+    darkgreen: { bonus: [3, 11], event: 7,  trap: 15 },
+    cyan:      { bonus: [4, 12], event: 8,  trap: 16 },
+    darkblue:  { bonus: [3, 11], event: 7,  trap: 15 },
+    purple:    { bonus: [4, 12], event: 8,  trap: 16 },
+    magenta:   { bonus: [7, 15], event: 11, trap: 3  },
+    pink:      { bonus: [3, 11], event: 7,  trap: 15 }
   };
 
   /* ---------- Mini-roues : contenu des effets ---------- */
@@ -57,8 +57,7 @@ window.PartyBoard = (() => {
   function spinWheel(category) {
     const list = WHEELS[category];
     const candidates = list.filter((w) => w.id !== wheelHistory[category]);
-    const pool = candidates.length > 0 ? candidates : list;
-    const pick = pool[Math.floor(Math.random() * pool.length)];
+    const pick = candidates[Math.floor(Math.random() * candidates.length)];
     wheelHistory[category] = pick.id;
     return pick;
   }
@@ -73,28 +72,26 @@ window.PartyBoard = (() => {
     return { index, type };
   }
 
-  /* ---------- Rendu du plateau (échelles + pions, taille adaptative) ---------- */
+  /* ---------- Rendu du plateau (TV) ---------- */
   function renderBoard(containerEl, players) {
     if (!containerEl) return;
     containerEl.innerHTML = "";
-    containerEl.classList.add("board-stage");
+    containerEl.className = "board-ladders";
 
-    // Dimensions forcées : sans hauteur, le plateau s'effondre à 0 px
-    // et les échelles/pions deviennent invisibles.
-    containerEl.style.position = "relative";
-    containerEl.style.display = "flex";
-    containerEl.style.justifyContent = "space-around";
-    containerEl.style.alignItems = "flex-end";
-    containerEl.style.width = "100%";
-    containerEl.style.height = "calc(100vh - 120px)";
-    containerEl.style.minHeight = "420px";
-    containerEl.style.padding = "2vh 2vw";
-    containerEl.style.boxSizing = "border-box";
-    containerEl.style.borderRadius = "16px";
-    containerEl.style.backgroundImage = `url('${cfg.assets.background}')`;
-    containerEl.style.backgroundSize = "cover";
-    containerEl.style.backgroundPosition = "center";
-    containerEl.style.overflow = "hidden";
+    // Hauteur calculée à partir du parent, indépendante du CSS
+    const parent = containerEl.parentElement;
+    const h = Math.max(420, (parent ? parent.clientHeight : window.innerHeight) - 40);
+    containerEl.style.cssText = [
+      "position:relative",
+      "display:flex",
+      "justify-content:space-evenly",
+      "align-items:flex-end",
+      "width:100%",
+      `height:${h}px`,
+      "min-height:420px",
+      "padding:10px 20px",
+      "box-sizing:border-box"
+    ].join(";");
 
     (players || []).forEach((p) => {
       const colorKey = p.colorKey || "red";
@@ -102,32 +99,61 @@ window.PartyBoard = (() => {
       const tile = Math.max(0, Math.min(MAX_POS, p.tile ?? 0));
       const pct = (tile / MAX_POS) * 100;
 
+      const col = document.createElement("div");
+      col.style.cssText = "position:relative;height:100%;width:clamp(60px,9vw,130px);";
+
       const lane = document.createElement("div");
-      lane.className = "ladder-lane";
-      lane.style.position = "relative";
-      lane.style.height = "84%";
-      lane.style.width = "clamp(40px, 7vw, 90px)";
-      lane.style.backgroundImage = `url('${colorCfg.ladder}')`;
-      lane.style.backgroundSize = "contain";
-      lane.style.backgroundRepeat = "no-repeat";
-      lane.style.backgroundPosition = "center";
+      lane.style.cssText = [
+        "position:absolute",
+        "left:0",
+        "right:0",
+        "bottom:50px",
+        "top:0",
+        `background-image:url('${colorCfg.ladder}')`,
+        "background-size:contain",
+        "background-repeat:no-repeat",
+        "background-position:center bottom"
+      ].join(";");
 
-      const pionImg = document.createElement("img");
-      pionImg.src = colorCfg.pion;
-      pionImg.alt = p.name || "";
-      pionImg.className = "pion";
-      pionImg.style.position = "absolute";
-      pionImg.style.left = "50%";
-      pionImg.style.transform = "translateX(-50%)";
-      pionImg.style.bottom = `${pct}%`;
-      pionImg.style.height = "clamp(28px, 5vh, 56px)";
-      pionImg.style.width = "auto";
-      pionImg.style.transition = "bottom 0.35s ease-out";
-      pionImg.style.zIndex = "5";
-      pionImg.style.filter = "drop-shadow(0 4px 6px rgba(0,0,0,0.45))";
-      lane.appendChild(pionImg);
+      const pion = document.createElement("img");
+      pion.src = colorCfg.pion;
+      pion.alt = p.name || "";
+      pion.className = "pion-img";
+      pion.style.cssText = [
+        "position:absolute",
+        "left:50%",
+        "transform:translateX(-50%)",
+        "height:56px",
+        "width:auto",
+        "z-index:5",
+        "transition:bottom 0.5s ease-out",
+        `bottom:calc(50px + ${pct}% * (100% - 50px - 56px) / 100%)`
+      ].join(";");
 
-      containerEl.appendChild(lane);
+      const label = document.createElement("div");
+      label.style.cssText = [
+        "position:absolute",
+        "left:0",
+        "right:0",
+        "bottom:0",
+        "height:44px",
+        "display:flex",
+        "flex-direction:column",
+        "align-items:center",
+        "justify-content:center",
+        "background:rgba(15,23,42,0.9)",
+        "border-radius:10px",
+        "color:#fff",
+        "font-size:0.8rem",
+        "font-weight:700",
+        "text-align:center"
+      ].join(";");
+      label.innerHTML = `<span>${p.name || "Joueur"}</span><span style="color:#94a3b8;font-weight:500">Échelon ${tile}/${MAX_POS}</span>`;
+
+      col.appendChild(lane);
+      col.appendChild(pion);
+      col.appendChild(label);
+      containerEl.appendChild(col);
     });
   }
 
@@ -146,12 +172,12 @@ window.PartyBoard = (() => {
 
   /* ---------- Application d'un effet de mini-roue ----------
      Retourne { category, wheelId, title, description, positions, scores, flags, bonusTurnPlayerId, rebounds }
-     `state` = { players:[{id,name,tile,score,shield,doubleNext,noBetNext,colorKey}], activePlayerId }
+     state = { players:[{id,name,tile,score,shield,doubleNext,noBetNext,colorKey}], activePlayerId }
   ---------------------------------------------------------- */
   function resolveWheel(category, state) {
     const wheel = spinWheel(category);
     const players = state.players;
-    const active = players.find((p) => p.id === state.activePlayerId) || players[0];
+    const active = players.find((p) => p.id === state.activePlayerId);
     const result = {
       wheelId: wheel.id,
       title: "",
@@ -165,8 +191,7 @@ window.PartyBoard = (() => {
 
     const clamp = (v) => Math.max(0, Math.min(MAX_POS, v));
     const setPos = (pid, v) => (result.positions[pid] = clamp(v));
-    const curPos = (pid) =>
-      result.positions[pid] ?? (players.find((p) => p.id === pid)?.tile ?? 0);
+    const curPos = (pid) => (result.positions[pid] ?? players.find((p) => p.id === pid)?.tile ?? 0);
 
     switch (wheel.id) {
       /* ----- BONUS ----- */
@@ -231,8 +256,7 @@ window.PartyBoard = (() => {
         break;
       case "pickpocket": {
         result.title = "❓ Pickpocket !";
-        const leader = [...players]
-          .filter((p) => p.id !== active.id)
+        const leader = [...players].filter((p) => p.id !== active.id)
           .sort((a, b) => (b.tile ?? 0) - (a.tile ?? 0))[0];
         if (leader && (leader.tile ?? 0) > (active.tile ?? 0)) {
           setPos(leader.id, curPos(leader.id) - 1);
@@ -269,9 +293,9 @@ window.PartyBoard = (() => {
 
   /* ---------- Résolution de la case d'arrivée (déclenche la mini-roue) ---------- */
   function resolveSpecialTile(type, players, activePlayerId) {
-    if (type === "bonus" || type === "trap" || type === "event") {
-      return resolveWheel(type, { players, activePlayerId });
-    }
+    if (type === "bonus") return resolveWheel("bonus", { players, activePlayerId });
+    if (type === "trap")  return resolveWheel("trap",  { players, activePlayerId });
+    if (type === "event") return resolveWheel("event", { players, activePlayerId });
     return null;
   }
 
