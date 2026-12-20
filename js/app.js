@@ -84,7 +84,7 @@
   function startAsHost() {
     role = "host";
     roomCode = generateRoomCode();
-    roomRef = db.ref(`rooms/${roomCode}`);
+    roomRef = db.ref(`party_rooms/${roomCode}`);
 
     const initialState = {
       code: roomCode,
@@ -279,7 +279,7 @@
   function joinAsPlayer(code, name) {
     role = "player";
     roomCode = code;
-    roomRef = db.ref(`rooms/${roomCode}`);
+    roomRef = db.ref(`party_rooms/${roomCode}`);
 
     roomRef.once("value").then((snap) => {
       if (!snap.exists()) {
