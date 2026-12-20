@@ -3,200 +3,267 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <title>Party Mix - Connexion</title>
+  <title>Party Mix - Buzzer</title>
   <style>
-    * { box-sizing: border-box; font-family: 'Segoe UI', system-ui, sans-serif; }
+    * { box-sizing: border-box; }
     body {
-      margin: 0; padding: 20px;
-      background: #1a1025; color: white;
-      display: flex; flex-direction: column; align-items: center; justify-content: center;
-      min-height: 100vh; text-align: center;
+      margin: 0;
+      padding: 20px;
+      background: #1a1025;
+      color: white;
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      text-align: center;
     }
     .hidden { display: none !important; }
-    h1 { color: #ffde59; margin-bottom: 10px; font-size: 2rem; }
+    h1 { color: #ffde59; margin-bottom: 10px; font-size: 2.2rem; }
     .card {
-      background: #2b1b3d; padding: 25px; border-radius: 20px;
-      width: 100%; max-width: 500px; box-shadow: 0 10px 30px rgba(0,0,0,0.4);
+      background: #2b1b3d;
+      padding: 25px;
+      border-radius: 20px;
+      width: 100%;
+      max-width: 500px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.5);
     }
-    button {
-      width: 100%; padding: 16px; margin: 10px 0; border: none; border-radius: 14px;
-      font-size: 1.2rem; font-weight: bold; cursor: pointer; transition: transform 0.1s;
-    }
-    button:active { transform: scale(0.96); }
-    .btn-tv { background: #00d2ff; color: #111; }
-    .btn-pad { background: #ff4b91; color: white; }
-    .btn-buzz { background: #ffde59; color: #111; height: 150px; font-size: 1.8rem; border-radius: 25px; }
     input {
-      width: 100%; padding: 14px; margin: 8px 0; border-radius: 12px;
-      border: 2px solid #4a306d; background: #1a1025; color: white;
-      font-size: 1.2rem; text-align: center;
+      width: 100%;
+      padding: 15px;
+      margin: 10px 0;
+      border-radius: 12px;
+      border: none;
+      font-size: 1.1rem;
+      text-align: center;
+      background: #3d2657;
+      color: white;
     }
-    .room-code {
-      font-size: 3.5rem; letter-spacing: 8px; font-weight: 900;
-      color: #00d2ff; margin: 10px 0;
+    input::placeholder { color: #b8a5d1; }
+    .btn {
+      width: 100%;
+      padding: 15px;
+      margin: 10px 0;
+      border-radius: 12px;
+      border: none;
+      font-size: 1.2rem;
+      font-weight: bold;
+      cursor: pointer;
+      background: #ff4757;
+      color: white;
+      transition: transform 0.1s;
     }
-    .qr-box img { border-radius: 12px; border: 6px solid white; margin: 10px 0; }
+    .btn-host { background: #5352ed; }
+    .btn:active { transform: scale(0.96); }
+
+    /* Écran Tablette / TV (Hôte) */
+    .room-code-display {
+      font-size: 3.5rem;
+      font-weight: 900;
+      letter-spacing: 8px;
+      color: #ffde59;
+      background: #1a1025;
+      padding: 15px 30px;
+      border-radius: 15px;
+      margin: 15px 0;
+      display: inline-block;
+    }
     .players-grid {
-      display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
-      gap: 10px; margin-top: 20px;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+      gap: 15px;
+      margin-top: 20px;
     }
-    .player-badge {
-      background: #3d2757; padding: 12px; border-radius: 12px;
-      font-weight: bold; border: 3px solid transparent; transition: 0.2s;
+    .player-card {
+      background: #3d2657;
+      padding: 20px 10px;
+      border-radius: 15px;
+      font-weight: bold;
+      font-size: 1.2rem;
+      transition: all 0.08s ease;
+      border: 3px solid transparent;
     }
-    .player-badge.buzzing {
-      background: #ffde59; color: #111; border-color: white; transform: scale(1.08);
+    .player-card.buzzed {
+      background: #2ed573;
+      color: #1a1025;
+      transform: scale(1.08);
+      border-color: #ffde59;
+      box-shadow: 0 0 25px #2ed573;
+    }
+
+    /* Bouton Buzzer Mobile */
+    #btn-buzzer {
+      width: 240px;
+      height: 240px;
+      border-radius: 50%;
+      border: 8px solid #ff6b81;
+      background: radial-gradient(circle at 30% 30%, #ff4757, #c0392b);
+      color: white;
+      font-size: 2rem;
+      font-weight: 900;
+      margin: 30px auto;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 15px 0 #8e241b, 0 20px 30px rgba(0,0,0,0.6);
+      cursor: pointer;
+      /* Indispensable pour la réactivité instantanée sur mobile */
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+      -webkit-tap-highlight-color: transparent;
+      transition: transform 0.05s, box-shadow 0.05s, background 0.05s;
+    }
+    #btn-buzzer.active {
+      transform: translateY(12px);
+      box-shadow: 0 3px 0 #8e241b, 0 0 40px #ffde59;
+      background: radial-gradient(circle at 30% 30%, #2ed573, #20bf6b);
+      border-color: #ffde59;
     }
   </style>
 </head>
 <body>
 
-  <!-- 1. MENU D'ACCUEIL -->
+  <h1>🎮 PARTY MIX</h1>
+
+  <!-- ÉCRAN D'ACCUEIL -->
   <div id="screen-home" class="card">
-    <h1>🎉 Party Mix</h1>
-    <p>Prototype Étape 1 : Connexion TV & Manettes</p>
-    <button class="btn-tv" onclick="startTV()">📺 Écran TV (Créer une salle)</button>
-    <button class="btn-pad" onclick="showJoin()">📱 Manette (Rejoindre)</button>
+    <button class="btn btn-host" onclick="createRoom()">📺 Créer une partie (Tablette / TV)</button>
+    <hr style="border-color: #3d2657; margin: 20px 0;">
+    <input type="text" id="input-code" placeholder="Code de la salle (ex: A4B2)" maxlength="4" style="text-transform: uppercase;">
+    <input type="text" id="input-name" placeholder="Votre pseudo" maxlength="12">
+    <button class="btn" onclick="joinRoom()">📱 Rejoindre (Manette)</button>
   </div>
 
-  <!-- 2. ÉCRAN TV (HÔTE) -->
-  <div id="screen-tv" class="card hidden" style="max-width: 800px;">
-    <h2>Rejoignez la partie !</h2>
-    <div id="tv-code" class="room-code">----</div>
-    <div class="qr-box">
-      <img id="tv-qr" src="" alt="QR Code" width="160" height="160">
-    </div>
-    <p id="tv-count">Joueurs connectés : 0 / 10</p>
-    <div id="tv-players" class="players-grid"></div>
+  <!-- ÉCRAN HÔTE (TABLETTE / TV) -->
+  <div id="screen-host" class="card hidden" style="max-width: 800px;">
+    <div>Code de la salle :</div>
+    <div id="host-room-code" class="room-code-display">----</div>
+    <div id="players-list" class="players-grid"></div>
   </div>
 
-  <!-- 3. ÉCRAN MANETTE : CONNEXION -->
-  <div id="screen-join" class="card hidden">
-    <h2>📱 Rejoindre</h2>
-    <input id="input-code" type="text" maxlength="4" placeholder="CODE (ex: A1B2)" style="text-transform: uppercase;">
-    <input id="input-name" type="text" maxlength="12" placeholder="Votre Pseudo">
-    <button class="btn-pad" onclick="joinRoom()">C'est parti !</button>
-    <p id="join-error" style="color: #ff6b6b;"></p>
+  <!-- ÉCRAN JOUEUR (TÉLÉPHONE) -->
+  <div id="screen-player" class="card hidden">
+    <h2 id="player-title" style="color: #ffde59; margin-top: 0;"></h2>
+    <p style="color: #b8a5d1;">Maintenez le bouton pour allumer votre buzzer !</p>
+    <div id="btn-buzzer">BUZZ !</div>
   </div>
 
-  <!-- 4. ÉCRAN MANETTE : EN JEU -->
-  <div id="screen-pad" class="card hidden">
-    <h2 id="pad-welcome">Joueur</h2>
-    <p>Appuyez sur le bouton pour faire clignoter votre nom sur la TV !</p>
-    <button class="btn-buzz" onclick="sendBuzz()">⚡ BUZZER !</button>
-  </div>
+  <!-- Firebase SDK (compat) -->
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-database-compat.js"></script>
 
-  <script type="module">
-    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-    import { getDatabase, ref, set, get, onValue, update } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
-
+  <script>
+    // Configuration Firebase
     const firebaseConfig = {
-      apiKey: "AIzaSyCj3jWrSpvUs1M3V-WAmGpE84_FTZpr49Q",
+      apiKey: "AIzaSyA-placeholder-votre-cle",
       authDomain: "game-shot-5e9cf.firebaseapp.com",
       databaseURL: "https://game-shot-5e9cf-default-rtdb.europe-west1.firebasedatabase.app",
       projectId: "game-shot-5e9cf",
-      storageBucket: "game-shot-5e9cf.firebasestorage.app",
-      messagingSenderId: "717107411669",
-      appId: "1:717107411669:web:1eefdcbf051dc457be005c"
+      storageBucket: "game-shot-5e9cf.appspot.com",
+      messagingSenderId: "000000000000",
+      appId: "1:000000000000:web:000000000000"
     };
 
-    const app = initializeApp(firebaseConfig);
-    const db = getDatabase(app);
+    firebase.initializeApp(firebaseConfig);
+    const db = firebase.database();
 
     let currentRoom = "";
-    let myPlayerId = "p_" + Math.random().toString(36).substring(2, 8);
+    let playerId = "";
 
-    // Si on arrive via le QR Code (?room=ABCD), on ouvre direct l'écran Manette
-    const urlParams = new URLSearchParams(window.location.search);
-    if (urlParams.has("room")) {
-      document.getElementById("input-code").value = urlParams.get("room").toUpperCase();
-      showScreen("screen-join");
+    // Générer un code à 4 caractères (lettres majuscules + chiffres)
+    function generateCode() {
+      const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+      let res = "";
+      for (let i = 0; i < 4; i++) {
+        res += chars.charAt(Math.floor(Math.random() * chars.length));
+      }
+      return res;
     }
 
-    function showScreen(id) {
-      ["screen-home", "screen-tv", "screen-join", "screen-pad"].forEach(s => {
-        document.getElementById(s).classList.add("hidden");
-      });
-      document.getElementById(id).classList.remove("hidden");
-    }
+    // CRÉER UNE PARTIE (HÔTE)
+    function createRoom() {
+      currentRoom = generateCode();
+      const hostId = "host_" + Math.random().toString(36).substr(2, 6);
 
-    // --- LOGIQUE TV ---
-    window.startTV = async function() {
-      const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-      let code = "";
-      for (let i = 0; i < 4; i++) code += chars[Math.floor(Math.random() * chars.length)];
-      currentRoom = code;
-
-      await set(ref(db, `party_rooms/${code}`), {
-        status: "lobby",
-        createdAt: Date.now(),
+      db.ref("rooms/" + currentRoom).set({
+        code: currentRoom,
+        hostId: hostId,
+        status: "waiting",
         players: {}
-      });
+      }).then(() => {
+        document.getElementById("screen-home").classList.add("hidden");
+        document.getElementById("screen-host").classList.remove("hidden");
+        document.getElementById("host-room-code").textContent = currentRoom;
 
-      document.getElementById("tv-code").textContent = code;
-      const joinUrl = window.location.origin + window.location.pathname + "?room=" + code;
-      document.getElementById("tv-qr").src = `https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=${encodeURIComponent(joinUrl)}`;
+        // Écouter les joueurs en temps réel
+        db.ref("rooms/" + currentRoom + "/players").on("value", (snapshot) => {
+          const players = snapshot.val() || {};
+          const list = document.getElementById("players-list");
+          list.innerHTML = "";
 
-      showScreen("screen-tv");
-
-      // Écouter les joueurs en temps réel
-      onValue(ref(db, `party_rooms/${code}/players`), (snapshot) => {
-        const players = snapshot.val() || {};
-        const list = Object.values(players);
-        document.getElementById("tv-count").textContent = `Joueurs connectés : ${list.length} / 10`;
-
-        const grid = document.getElementById("tv-players");
-        grid.innerHTML = "";
-        list.forEach(p => {
-          const div = document.createElement("div");
-          div.className = "player-badge" + (p.buzz ? " buzzing" : "");
-          div.textContent = p.name;
-          grid.appendChild(div);
+          Object.keys(players).forEach((id) => {
+            const p = players[id];
+            const div = document.createElement("div");
+            div.className = "player-card" + (p.buzzed ? " buzzed" : "");
+            div.textContent = p.name + (p.buzzed ? " 🔔" : "");
+            list.appendChild(div);
+          });
         });
       });
-    };
+    }
 
-    // --- LOGIQUE MANETTE ---
-    window.showJoin = () => showScreen("screen-join");
-
-    window.joinRoom = async function() {
+    // REJOINDRE UNE PARTIE (JOUEUR)
+    function joinRoom() {
       const code = document.getElementById("input-code").value.trim().toUpperCase();
       const name = document.getElementById("input-name").value.trim();
-      const errEl = document.getElementById("join-error");
 
       if (code.length !== 4 || !name) {
-        errEl.textContent = "Entrez un code à 4 lettres et un pseudo !";
-        return;
-      }
-
-      const roomSnap = await get(ref(db, `party_rooms/${code}`));
-      if (!roomSnap.exists()) {
-        errEl.textContent = "Salle introuvable !";
-        return;
-      }
-
-      const players = roomSnap.val().players || {};
-      if (Object.keys(players).length >= 10) {
-        errEl.textContent = "La salle est pleine (10 max) !";
+        alert("Entrez un code à 4 caractères et votre pseudo !");
         return;
       }
 
       currentRoom = code;
-      await set(ref(db, `party_rooms/${code}/players/${myPlayerId}`), {
+      playerId = "p_" + Math.random().toString(36).substr(2, 6);
+
+      db.ref("rooms/" + currentRoom + "/players/" + playerId).set({
         name: name,
-        buzz: false
+        buzzed: false
+      }).then(() => {
+        document.getElementById("screen-home").classList.add("hidden");
+        document.getElementById("screen-player").classList.remove("hidden");
+        document.getElementById("player-title").textContent = name + " (" + currentRoom + ")";
       });
+    }
 
-      document.getElementById("pad-welcome").textContent = "🎮 " + name;
-      showScreen("screen-pad");
+    // GESTION DU BUZZER INSTANTANÉ (APPUI / RELÂCHEMENT)
+    const btnBuzzer = document.getElementById("btn-buzzer");
+
+    // 1. Quand on APPUIE (doigt posé) -> s'allume immédiatement
+    btnBuzzer.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      if (!currentRoom || !playerId) return;
+      btnBuzzer.classList.add("active");
+      db.ref(`rooms/${currentRoom}/players/${playerId}`).update({
+        buzzed: true,
+        buzzTime: Date.now()
+      });
+    });
+
+    // 2. Quand on RELÂCHE (ou si le doigt glisse) -> s'éteint immédiatement
+    const releaseBuzzer = (e) => {
+      if (e) e.preventDefault();
+      if (!currentRoom || !playerId) return;
+      btnBuzzer.classList.remove("active");
+      db.ref(`rooms/${currentRoom}/players/${playerId}`).update({
+        buzzed: false
+      });
     };
 
-    window.sendBuzz = async function() {
-      if (navigator.vibrate) navigator.vibrate(50); // Petite vibration sur Android
-      const playerRef = ref(db, `party_rooms/${currentRoom}/players/${myPlayerId}`);
-      await update(playerRef, { buzz: true });
-      setTimeout(() => update(playerRef, { buzz: false }), 400);
-    };
+    btnBuzzer.addEventListener("pointerup", releaseBuzzer);
+    btnBuzzer.addEventListener("pointercancel", releaseBuzzer);
+    btnBuzzer.addEventListener("pointerleave", releaseBuzzer);
   </script>
 </body>
 </html>
