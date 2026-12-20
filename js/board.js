@@ -10,16 +10,16 @@ window.PartyBoard = (() => {
 
   /* ---------- Cases spéciales par couleur (cahier des charges §4) ---------- */
   const SPECIAL_TILES = {
-    red:      { bonus: [4, 12], event: 8,  trap: 16 },
-    orange:   { bonus: [4, 11], event: 8,  trap: 15 },
-    yellow:   { bonus: [4, 12], event: 8,  trap: 16 },
-    olive:    { bonus: [3, 11], event: 7,  trap: 15 },
-    darkgreen:{ bonus: [3, 11], event: 7,  trap: 15 },
-    cyan:     { bonus: [4, 12], event: 8,  trap: 16 },
-    darkblue: { bonus: [3, 11], event: 7,  trap: 15 },
-    purple:   { bonus: [4, 12], event: 8,  trap: 16 },
-    magenta:  { bonus: [7, 15], event: 11, trap: 3 },
-    pink:     { bonus: [3, 11], event: 7,  trap: 15 }
+    red:       { bonus: [4, 12], event: 8, trap: 16 },
+    orange:    { bonus: [4, 11], event: 8, trap: 15 },
+    yellow:    { bonus: [4, 12], event: 8, trap: 16 },
+    olive:     { bonus: [3, 11], event: 7, trap: 15 },
+    darkgreen: { bonus: [3, 11], event: 7, trap: 15 },
+    cyan:      { bonus: [4, 12], event: 8, trap: 16 },
+    darkblue:  { bonus: [3, 11], event: 7, trap: 15 },
+    purple:    { bonus: [4, 12], event: 8, trap: 16 },
+    magenta:   { bonus: [7, 15], event: 11, trap: 3 },
+    pink:      { bonus: [3, 11], event: 7, trap: 15 }
   };
 
   /* ---------- Mini-roues : contenu des effets ---------- */
@@ -35,16 +35,16 @@ window.PartyBoard = (() => {
       { id: "poisoned", label: "Cadeau empoisonné (-1 pour toi, +1 pour le dernier)" }
     ],
     event: [
-      { id: "swap",     label: "Échange de places" },
-      { id: "elevator", label: "Ascenseur général (+1 pour tous)" },
-      { id: "quake",    label: "Tremblement de terre (-1 pour les autres)" },
-      { id: "pickpocket", label: "Pickpocket (vol 1 échelon au leader)" },
+      { id: "swap",              label: "Échange de places" },
+      { id: "elevator",          label: "Ascenseur général (+1 pour tous)" },
+      { id: "quake",             label: "Tremblement de terre (-1 pour les autres)" },
+      { id: "pickpocket",        label: "Pickpocket (vol 1 échelon au leader)" },
       { id: "double_or_nothing", label: "Quitte ou double (+2 / -2)" },
-      { id: "bonus_turn", label: "Tour bonus" }
+      { id: "bonus_turn",        label: "Tour bonus" }
     ]
   };
 
-  /* Historique anti-répétition (mémorisé par la TV, réinitialisé à chaque partie) */
+  /* Historique anti-répétition (réinitialisé à chaque partie) */
   const wheelHistory = { bonus: null, trap: null, event: null };
 
   function resetHistory() {
@@ -57,7 +57,8 @@ window.PartyBoard = (() => {
   function spinWheel(category) {
     const list = WHEELS[category];
     const candidates = list.filter((w) => w.id !== wheelHistory[category]);
-    const pick = candidates[Math.floor(Math.random() * candidates.length)];
+    const pool = candidates.length > 0 ? candidates : list;
+    const pick = pool[Math.floor(Math.random() * pool.length)];
     wheelHistory[category] = pick.id;
     return pick;
   }
@@ -72,28 +73,33 @@ window.PartyBoard = (() => {
     return { index, type };
   }
 
-  /* ---------- Rendu (conservé de la version précédente, taille adaptative) ---------- */
+  /* ---------- Rendu du plateau (échelles + pions, taille adaptative) ---------- */
   function renderBoard(containerEl, players) {
     if (!containerEl) return;
     containerEl.innerHTML = "";
     containerEl.classList.add("board-stage");
+
+    // Dimensions forcées : sans hauteur, le plateau s'effondre à 0 px
+    // et les échelles/pions deviennent invisibles.
     containerEl.style.position = "relative";
-    containerEl.style.width = "100%";
-    containerEl.style.height = "calc(100vh - 80px)";
-    containerEl.style.minHeight = "420px";
-    containerEl.style.backgroundImage = `url('${cfg.assets.background}')`;
-    containerEl.style.backgroundSize = "cover";
-    containerEl.style.backgroundPosition = "center";
-    containerEl.style.borderRadius = "16px";
     containerEl.style.display = "flex";
     containerEl.style.justifyContent = "space-around";
     containerEl.style.alignItems = "flex-end";
+    containerEl.style.width = "100%";
+    containerEl.style.height = "calc(100vh - 120px)";
+    containerEl.style.minHeight = "420px";
     containerEl.style.padding = "2vh 2vw";
+    containerEl.style.boxSizing = "border-box";
+    containerEl.style.borderRadius = "16px";
+    containerEl.style.backgroundImage = `url('${cfg.assets.background}')`;
+    containerEl.style.backgroundSize = "cover";
+    containerEl.style.backgroundPosition = "center";
+    containerEl.style.overflow = "hidden";
 
     (players || []).forEach((p) => {
       const colorKey = p.colorKey || "red";
       const colorCfg = cfg.colors[colorKey] || cfg.colors.red;
-      const tile = p.tile ?? 0;
+      const tile = Math.max(0, Math.min(MAX_POS, p.tile ?? 0));
       const pct = (tile / MAX_POS) * 100;
 
       const lane = document.createElement("div");
@@ -125,7 +131,7 @@ window.PartyBoard = (() => {
     });
   }
 
-  /* ---------- Déplacement pas à pas (plafonné à 20, plancher 0) ---------- */
+  /* ---------- Déplacement pas à pas (plafonné à MAX_POS) ---------- */
   async function animateMove(startTile, steps, onStep) {
     let current = startTile;
     for (let i = 0; i < steps; i++) {
@@ -139,27 +145,28 @@ window.PartyBoard = (() => {
   }
 
   /* ---------- Application d'un effet de mini-roue ----------
-     Retourne { positions: {pid: newTile}, scores: {pid: delta}, shields, doubles, skipBets, title, description }
-     `state` = { players:[{id,tile,score,shield,doubleNext,noBetNext,colorKey}], activePlayerId }
+     Retourne { category, wheelId, title, description, positions, scores, flags, bonusTurnPlayerId, rebounds }
+     `state` = { players:[{id,name,tile,score,shield,doubleNext,noBetNext,colorKey}], activePlayerId }
   ---------------------------------------------------------- */
   function resolveWheel(category, state) {
     const wheel = spinWheel(category);
     const players = state.players;
-    const active = players.find((p) => p.id === state.activePlayerId);
+    const active = players.find((p) => p.id === state.activePlayerId) || players[0];
     const result = {
       wheelId: wheel.id,
       title: "",
       description: wheel.label,
-      positions: {},   // nouvelles positions d'échelle
-      scores: {},      // deltas de points
-      flags: {},       // { pid: { shield, doubleNext, noBetNext } }
+      positions: {},
+      scores: {},
+      flags: {},
       bonusTurnPlayerId: null,
-      rebounds: []     // joueurs ayant atterri sur une case spéciale (rebond max 1)
+      rebounds: []
     };
 
     const clamp = (v) => Math.max(0, Math.min(MAX_POS, v));
     const setPos = (pid, v) => (result.positions[pid] = clamp(v));
-    const curPos = (pid) => (result.positions[pid] ?? players.find((p) => p.id === pid)?.tile ?? 0);
+    const curPos = (pid) =>
+      result.positions[pid] ?? (players.find((p) => p.id === pid)?.tile ?? 0);
 
     switch (wheel.id) {
       /* ----- BONUS ----- */
@@ -179,12 +186,12 @@ window.PartyBoard = (() => {
       /* ----- PIÈGE ----- */
       case "slide":
         result.title = "⚠️ Glissade !";
-        if (!(active.shield)) setPos(active.id, curPos(active.id) - 2);
+        if (!active.shield) setPos(active.id, curPos(active.id) - 2);
         else result.flags[active.id] = { shield: false };
         break;
       case "brake":
         result.title = "⚠️ Coup de frein !";
-        if (!(active.shield)) result.flags[active.id] = { noBetNext: true };
+        if (!active.shield) result.flags[active.id] = { noBetNext: true };
         else result.flags[active.id] = { shield: false };
         break;
       case "poisoned": {
@@ -224,7 +231,8 @@ window.PartyBoard = (() => {
         break;
       case "pickpocket": {
         result.title = "❓ Pickpocket !";
-        const leader = [...players].filter((p) => p.id !== active.id)
+        const leader = [...players]
+          .filter((p) => p.id !== active.id)
           .sort((a, b) => (b.tile ?? 0) - (a.tile ?? 0))[0];
         if (leader && (leader.tile ?? 0) > (active.tile ?? 0)) {
           setPos(leader.id, curPos(leader.id) - 1);
@@ -249,7 +257,7 @@ window.PartyBoard = (() => {
         break;
     }
 
-    // Mémorise les joueurs qui ont atterri sur une case spéciale (rebond éventuel)
+    // Joueurs ayant atterri sur une case spéciale (rebond éventuel, max 1)
     Object.keys(result.positions).forEach((pid) => {
       const p = players.find((x) => x.id === pid);
       const info = getTileInfo(result.positions[pid], p?.colorKey || "red");
@@ -261,9 +269,9 @@ window.PartyBoard = (() => {
 
   /* ---------- Résolution de la case d'arrivée (déclenche la mini-roue) ---------- */
   function resolveSpecialTile(type, players, activePlayerId) {
-    if (type === "bonus") return { category: "bonus", ...resolveWheel("bonus", { players, activePlayerId }) };
-    if (type === "trap")  return { category: "trap",  ...resolveWheel("trap",  { players, activePlayerId }) };
-    if (type === "event") return { category: "event", ...resolveWheel("event", { players, activePlayerId }) };
+    if (type === "bonus" || type === "trap" || type === "event") {
+      return resolveWheel(type, { players, activePlayerId });
+    }
     return null;
   }
 
