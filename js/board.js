@@ -22,7 +22,8 @@ window.PartyBoard = (() => {
     containerEl.classList.add("board-stage");
     containerEl.style.position = "relative";
     containerEl.style.width = "100%";
-    containerEl.style.minHeight = "480px";
+    containerEl.style.height = "calc(100vh - 80px)";
+    containerEl.style.minHeight = "420px";
     containerEl.style.backgroundImage = `url('${cfg.assets.background}')`;
     containerEl.style.backgroundSize = "cover";
     containerEl.style.backgroundPosition = "center";
@@ -30,8 +31,9 @@ window.PartyBoard = (() => {
     containerEl.style.display = "flex";
     containerEl.style.justifyContent = "space-around";
     containerEl.style.alignItems = "flex-end";
-    containerEl.style.padding = "20px 10px";
+    containerEl.style.padding = "2vh 2vw";
     containerEl.style.overflow = "hidden";
+    containerEl.style.boxSizing = "border-box";
 
     const maxPos = cfg.board.maxPos || 20;
     const minPct = cfg.board.bottomOffsetPercent ?? 4;
@@ -45,12 +47,27 @@ window.PartyBoard = (() => {
       const lane = document.createElement("div");
       lane.className = "ladder-lane" + (p.isActive ? " active-lane" : "");
       lane.style.position = "relative";
-      lane.style.height = "440px";
-      lane.style.width = "90px";
+      lane.style.height = "84%";
+      lane.style.width = "clamp(55px, 9vw, 120px)";
       lane.style.display = "flex";
       lane.style.flexDirection = "column";
       lane.style.alignItems = "center";
       lane.style.justifyContent = "flex-end";
+
+      // Nom du joueur au-dessus de l'échelle
+      const label = document.createElement("div");
+      label.textContent = p.name;
+      label.style.position = "absolute";
+      label.style.top = "-4vh";
+      label.style.padding = "3px 10px";
+      label.style.borderRadius = "12px";
+      label.style.background = p.isActive ? (p.color || "#ef4444") : "rgba(15, 23, 42, 0.75)";
+      label.style.color = "#fff";
+      label.style.fontWeight = "bold";
+      label.style.fontSize = "clamp(0.75rem, 1.5vw, 1.1rem)";
+      label.style.whiteSpace = "nowrap";
+      label.style.boxShadow = p.isActive ? "0 0 12px rgba(255,255,255,0.8)" : "none";
+      lane.appendChild(label);
 
       // Image de l'échelle
       const ladderImg = document.createElement("img");
@@ -58,7 +75,9 @@ window.PartyBoard = (() => {
       ladderImg.alt = `Échelle ${colorKey}`;
       ladderImg.style.height = "100%";
       ladderImg.style.width = "auto";
+      ladderImg.style.maxWidth = "100%";
       ladderImg.style.objectFit = "contain";
+      ladderImg.style.filter = p.isActive ? "drop-shadow(0 0 10px rgba(255,255,255,0.7))" : "none";
       lane.appendChild(ladderImg);
 
       // Image du pion
@@ -66,115 +85,68 @@ window.PartyBoard = (() => {
       pionImg.src = cfg.assets.pion(colorKey);
       pionImg.alt = p.name;
       pionImg.style.position = "absolute";
-      pionImg.style.left = "50%";
       pionImg.style.bottom = `${bottomPct}%`;
+      pionImg.style.left = "50%";
       pionImg.style.transform = "translateX(-50%)";
-      pionImg.style.width = p.isActive ? "54px" : "44px";
-      pionImg.style.transition = "bottom 0.3s ease, width 0.2s ease";
-      pionImg.style.filter = p.isActive ? "drop-shadow(0 0 10px #fff)" : "none";
+      pionImg.style.height = "clamp(32px, 7vh, 72px)";
+      pionImg.style.width = "auto";
+      pionImg.style.transition = "bottom 0.35s ease-out";
+      pionImg.style.zIndex = "5";
+      pionImg.style.filter = "drop-shadow(0 4px 6px rgba(0,0,0,0.45))";
       lane.appendChild(pionImg);
-
-      // Nom du joueur sous l'échelle
-      const label = document.createElement("div");
-      label.textContent = `${p.name} (${tile}/${maxPos})`;
-      label.style.position = "absolute";
-      label.style.bottom = "-2px";
-      label.style.background = "rgba(0,0,0,0.75)";
-      label.style.color = "#fff";
-      label.style.padding = "2px 8px";
-      label.style.borderRadius = "8px";
-      label.style.fontSize = "12px";
-      label.style.fontWeight = "bold";
-      label.style.whiteSpace = "nowrap";
-      lane.appendChild(label);
 
       containerEl.appendChild(lane);
     });
   }
 
   async function animateMove(startTile, steps, onStep) {
-    const maxTile = cfg.board.maxPos || 20;
+    const maxPos = cfg.board.maxPos || 20;
     let current = startTile;
-
     for (let i = 0; i < steps; i++) {
-      if (current >= maxTile) break;
-      current += 1;
+      if (current >= maxPos) break;
+      current++;
+      if (onStep) await onStep(current);
       if (window.PartyAudio && window.PartyAudio.step) window.PartyAudio.step();
-      if (typeof onStep === "function") {
-        await onStep(current, i + 1, steps);
-      }
       await new Promise((r) => setTimeout(r, 320));
     }
     return current;
   }
 
-  async function spinWheel(wheelEl, totalSegments, targetIndex, durationMs = 2200) {
-    if (!wheelEl) return targetIndex;
-    const segAngle = 360 / totalSegments;
-    const extraTurns = 4 * 360;
-    const finalAngle = extraTurns + (360 - targetIndex * segAngle - segAngle / 2);
-
-    wheelEl.style.transition = `transform ${durationMs}ms cubic-bezier(0.15, 0.85, 0.25, 1)`;
-    wheelEl.style.transform = `rotate(${finalAngle}deg)`;
-
-    const tickInterval = setInterval(() => {
-      if (window.PartyAudio && window.PartyAudio.wheelTick) window.PartyAudio.wheelTick();
-    }, 180);
-
-    await new Promise((r) => setTimeout(r, durationMs));
-    clearInterval(tickInterval);
-
-    return targetIndex;
-  }
-
-  function resolveSpecialTile(tileType, players, activePlayerId) {
-    const list = window.PARTY_DATA?.specialTiles?.[tileType];
-    if (!list || !list.length) {
+  function resolveSpecialTile(type, players, activePlayerId) {
+    const effects = {};
+    if (type === "bonus") {
+      effects[activePlayerId] = 2;
       return {
-        type: tileType,
-        title: tileType === "bonus" ? "Case Bonus !" : tileType === "trap" ? "Case Piège !" : "Événement !",
-        description: tileType === "bonus" ? "+2 points !" : tileType === "trap" ? "-2 points !" : "+1 point pour tous !",
-        effects: { [activePlayerId]: tileType === "bonus" ? 2 : tileType === "trap" ? -2 : 1 }
+        title: "⭐ Case Bonus !",
+        description: "Le joueur actif gagne +2 points !",
+        effects
       };
     }
-
-    const picked = list[Math.floor(Math.random() * list.length)];
-    const effects = {};
-
-    if (tileType === "bonus") {
-      if (window.PartyAudio && window.PartyAudio.bonus) window.PartyAudio.bonus();
-      effects[activePlayerId] = picked.points ?? 2;
-    } else if (tileType === "trap") {
-      if (window.PartyAudio && window.PartyAudio.trap) window.PartyAudio.trap();
-      effects[activePlayerId] = picked.points ?? -2;
-    } else if (tileType === "event") {
-      if (window.PartyAudio && window.PartyAudio.event) window.PartyAudio.event();
-      if (picked.target === "all") {
-        players.forEach((p) => {
-          effects[p.id] = picked.points ?? 1;
-        });
-      } else if (picked.target === "others") {
-        players.forEach((p) => {
-          if (p.id !== activePlayerId) effects[p.id] = picked.points ?? -1;
-        });
-      } else {
-        effects[activePlayerId] = picked.points ?? 1;
-      }
+    if (type === "trap") {
+      effects[activePlayerId] = -2;
+      return {
+        title: "⚠️ Case Piège !",
+        description: "Le joueur actif perd 2 points !",
+        effects
+      };
     }
-
-    return {
-      type: tileType,
-      title: picked.title || "Effet spécial",
-      description: picked.description || "",
-      effects
-    };
+    if (type === "event") {
+      (players || []).forEach((p) => {
+        effects[p.id] = 1;
+      });
+      return {
+        title: "❓ Événement !",
+        description: "Tout le monde gagne +1 point !",
+        effects
+      };
+    }
+    return { title: "", description: "", effects };
   }
 
   return {
     getTileInfo,
     renderBoard,
     animateMove,
-    spinWheel,
     resolveSpecialTile
   };
 })();
