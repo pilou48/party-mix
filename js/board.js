@@ -1,86 +1,99 @@
 /* =========================================================
-   PARTY MIX v2.0 — Plateau, Pions, Roue & Cases Spéciales
+   PARTY MIX v2.0 — Plateau (Échelles & Pions), Roue & Cases
    ========================================================= */
 
 window.PartyBoard = (() => {
   const cfg = window.PartyConfig;
 
-  function getTileInfo(index) {
-    const tiles = cfg.board.tiles || [];
-    const safeIdx = Math.max(0, Math.min(tiles.length - 1, index));
-    return tiles[safeIdx] || { index: safeIdx, type: "normal", x: 50, y: 50 };
+  function getTileInfo(index, colorKey = "red") {
+    const colorCfg = cfg.colors[colorKey] || cfg.colors.red;
+    let type = "normal";
+    if (colorCfg.bonus && colorCfg.bonus.includes(index)) type = "bonus";
+    else if (colorCfg.event && colorCfg.event.includes(index)) type = "event";
+    else if (colorCfg.trap && colorCfg.trap.includes(index)) type = "trap";
+
+    return { index, type };
   }
 
-  function renderBoard(containerEl, players, options = {}) {
+  function renderBoard(containerEl, players) {
     if (!containerEl) return;
-    const { showCalibration = false } = options;
 
     containerEl.innerHTML = "";
     containerEl.classList.add("board-stage");
+    containerEl.style.position = "relative";
+    containerEl.style.width = "100%";
+    containerEl.style.minHeight = "480px";
+    containerEl.style.backgroundImage = `url('${cfg.assets.background}')`;
+    containerEl.style.backgroundSize = "cover";
+    containerEl.style.backgroundPosition = "center";
+    containerEl.style.borderRadius = "16px";
+    containerEl.style.display = "flex";
+    containerEl.style.justifyContent = "space-around";
+    containerEl.style.alignItems = "flex-end";
+    containerEl.style.padding = "20px 10px";
+    containerEl.style.overflow = "hidden";
 
-    // Image du plateau
-    const img = document.createElement("img");
-    img.src = cfg.assets.boardImage;
-    img.alt = "Plateau Party Mix";
-    img.className = "board-image";
-    containerEl.appendChild(img);
+    const maxPos = cfg.board.maxPos || 20;
+    const minPct = cfg.board.bottomOffsetPercent ?? 4;
+    const maxPct = cfg.board.topOffsetPercent ?? 92;
 
-    // Calque optionnel de calibrage (numéros de cases)
-    if (showCalibration) {
-      (cfg.board.tiles || []).forEach((tile) => {
-        const dot = document.createElement("div");
-        dot.className = `tile-debug-dot tile-${tile.type}`;
-        dot.style.left = `${tile.x}%`;
-        dot.style.top = `${tile.y}%`;
-        dot.textContent = tile.index;
-        containerEl.appendChild(dot);
-      });
-    }
-
-    // Regrouper les joueurs par case pour éviter qu'ils se superposent
-    const byTile = {};
     (players || []).forEach((p) => {
-      const idx = p.tile ?? 0;
-      if (!byTile[idx]) byTile[idx] = [];
-      byTile[idx].push(p);
-    });
+      const colorKey = p.colorKey || "red";
+      const tile = Math.max(0, Math.min(maxPos, p.tile ?? 0));
+      const bottomPct = minPct + (tile / maxPos) * (maxPct - minPct);
 
-    const offsets = [
-      { dx: -1.8, dy: -1.8 },
-      { dx: 1.8, dy: -1.8 },
-      { dx: -1.8, dy: 1.8 },
-      { dx: 1.8, dy: 1.8 },
-      { dx: 0, dy: -2.6 },
-      { dx: 0, dy: 2.6 },
-      { dx: -2.6, dy: 0 },
-      { dx: 2.6, dy: 0 }
-    ];
+      const lane = document.createElement("div");
+      lane.className = "ladder-lane" + (p.isActive ? " active-lane" : "");
+      lane.style.position = "relative";
+      lane.style.height = "440px";
+      lane.style.width = "90px";
+      lane.style.display = "flex";
+      lane.style.flexDirection = "column";
+      lane.style.alignItems = "center";
+      lane.style.justifyContent = "flex-end";
 
-    Object.keys(byTile).forEach((tileIdxStr) => {
-      const tile = getTileInfo(Number(tileIdxStr));
-      const group = byTile[tileIdxStr];
+      // Image de l'échelle
+      const ladderImg = document.createElement("img");
+      ladderImg.src = cfg.assets.ladder(colorKey);
+      ladderImg.alt = `Échelle ${colorKey}`;
+      ladderImg.style.height = "100%";
+      ladderImg.style.width = "auto";
+      ladderImg.style.objectFit = "contain";
+      lane.appendChild(ladderImg);
 
-      group.forEach((p, i) => {
-        const off = group.length === 1 ? { dx: 0, dy: 0 } : offsets[i % offsets.length];
-        const pawn = document.createElement("div");
-        pawn.className = "board-pawn" + (p.isActive ? " active-pawn" : "");
-        pawn.style.left = `${tile.x + off.dx}%`;
-        pawn.style.top = `${tile.y + off.dy}%`;
-        pawn.style.backgroundColor = p.colorHex || p.color || "#ff4d6d";
-        pawn.title = p.name;
+      // Image du pion
+      const pionImg = document.createElement("img");
+      pionImg.src = cfg.assets.pion(colorKey);
+      pionImg.alt = p.name;
+      pionImg.style.position = "absolute";
+      pionImg.style.left = "50%";
+      pionImg.style.bottom = `${bottomPct}%`;
+      pionImg.style.transform = "translateX(-50%)";
+      pionImg.style.width = p.isActive ? "54px" : "44px";
+      pionImg.style.transition = "bottom 0.3s ease, width 0.2s ease";
+      pionImg.style.filter = p.isActive ? "drop-shadow(0 0 10px #fff)" : "none";
+      lane.appendChild(pionImg);
 
-        const label = document.createElement("span");
-        label.className = "pawn-initial";
-        label.textContent = (p.name || "?").slice(0, 2).toUpperCase();
-        pawn.appendChild(label);
+      // Nom du joueur sous l'échelle
+      const label = document.createElement("div");
+      label.textContent = `${p.name} (${tile}/${maxPos})`;
+      label.style.position = "absolute";
+      label.style.bottom = "-2px";
+      label.style.background = "rgba(0,0,0,0.75)";
+      label.style.color = "#fff";
+      label.style.padding = "2px 8px";
+      label.style.borderRadius = "8px";
+      label.style.fontSize = "12px";
+      label.style.fontWeight = "bold";
+      label.style.whiteSpace = "nowrap";
+      lane.appendChild(label);
 
-        containerEl.appendChild(pawn);
-      });
+      containerEl.appendChild(lane);
     });
   }
 
   async function animateMove(startTile, steps, onStep) {
-    const maxTile = (cfg.board.tiles || []).length - 1;
+    const maxTile = cfg.board.maxPos || 20;
     let current = startTile;
 
     for (let i = 0; i < steps; i++) {
@@ -119,9 +132,9 @@ window.PartyBoard = (() => {
     if (!list || !list.length) {
       return {
         type: tileType,
-        title: "Case normale",
-        description: "Rien de spécial ici.",
-        effects: {}
+        title: tileType === "bonus" ? "Case Bonus !" : tileType === "trap" ? "Case Piège !" : "Événement !",
+        description: tileType === "bonus" ? "+2 points !" : tileType === "trap" ? "-2 points !" : "+1 point pour tous !",
+        effects: { [activePlayerId]: tileType === "bonus" ? 2 : tileType === "trap" ? -2 : 1 }
       };
     }
 
