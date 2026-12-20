@@ -25,8 +25,8 @@
   let currentRoomState = null;
 
   function showScreen(name) {
-    Object.values(screens).forEach((el) => el && el.classList.add("hidden"));
-    if (screens[name]) screens[name].classList.remove("hidden");
+    Object.values(screens).forEach((el) => el && el.classList.remove("active"));
+    if (screens[name]) screens[name].classList.add("active");
   }
 
   function generateRoomCode() {
@@ -47,11 +47,10 @@
      ACCUEIL & NAVIGATION
      ========================================================= */
   const btnCreateRoom = document.getElementById("btn-create-room");
-  const formJoin = document.getElementById("form-join");
+  const btnJoinRoom = document.getElementById("btn-join-room");
   const inputRoomCode = document.getElementById("input-room-code");
   const inputPlayerName = document.getElementById("input-player-name");
 
-  // Pré-remplissage si ?room=XXXX dans l'URL (via QR Code)
   const urlParams = new URLSearchParams(window.location.search);
   const urlRoom = urlParams.get("room");
   if (urlRoom && inputRoomCode) {
@@ -65,9 +64,8 @@
     };
   }
 
-  if (formJoin) {
-    formJoin.onsubmit = (e) => {
-      e.preventDefault();
+  if (btnJoinRoom) {
+    btnJoinRoom.onclick = () => {
       if (window.PartyAudio && window.PartyAudio.click) window.PartyAudio.click();
       const code = (inputRoomCode?.value || "").trim().toUpperCase();
       const name = (inputPlayerName?.value || "").trim() || "Joueur";
@@ -89,32 +87,24 @@
 
     const initialState = {
       code: roomCode,
-      status: "lobby", // lobby | playing | minigame | finished
+      status: "lobby",
       turnIndex: 0,
-      turnPhase: "roll", // roll | moving | special | minigame
+      turnPhase: "roll",
       playedMinigames: [],
       lastMessage: "En attente des joueurs...",
       createdAt: Date.now()
     };
 
-    roomRef
-      .set(initialState)
-      .then(() => {
-        showScreen("host");
-        renderHostLobbyQR();
-        listenHostRoom();
-      })
-      .catch((err) => {
-        console.error("Erreur Firebase :", err);
-        alert("Impossible de créer le salon : " + err.message);
-      });
+    roomRef.set(initialState).then(() => {
+      showScreen("host");
+      renderHostLobbyQR();
+      listenHostRoom();
+    });
   }
 
   function renderHostLobbyQR() {
     const codeEl = document.getElementById("host-room-code");
-    const lobbyCodeEl = document.getElementById("host-lobby-code");
     if (codeEl) codeEl.textContent = roomCode;
-    if (lobbyCodeEl) lobbyCodeEl.textContent = roomCode;
 
     const qrBox = document.getElementById("host-qrcode");
     if (qrBox && window.QRCode) {
@@ -129,7 +119,7 @@
   }
 
   function listenHostRoom() {
-    const btnStartGame = document.getElementById("btn-host-start");
+    const btnStartGame = document.getElementById("btn-start-game");
     if (btnStartGame) {
       btnStartGame.onclick = () => {
         if (!currentRoomState) return;
@@ -156,46 +146,39 @@
       const players = getPlayersArray(state.players);
       const activePlayer = players[state.turnIndex % Math.max(1, players.length)];
 
-      // Compteur & liste lobby
-      const countEl = document.getElementById("host-player-count");
-      if (countEl) countEl.textContent = players.length;
-
-      const lobbyListEl = document.getElementById("host-lobby-players");
-      if (lobbyListEl) {
-        lobbyListEl.innerHTML = players
-          .map(
-            (p) => `
-            <li class="lobby-player-item" style="border-left: 6px solid ${p.colorHex || p.color}">
-              <span>${p.name}</span>
-            </li>`
-          )
+      // Mise à jour liste des joueurs / scores
+      const scoreboardEl = document.getElementById("host-scoreboard");
+      if (scoreboardEl) {
+        scoreboardEl.innerHTML = players
+          .map((p) => {
+            const isActive = activePlayer && p.id === activePlayer.id && state.status === "playing";
+            return `
+              <div class="score-card ${isActive ? "active-turn" : ""}" style="border-left: 6px solid ${p.color || "#ef4444"}">
+                <span class="score-name">${p.name}</span>
+                <span class="score-pts">${p.score ?? 0} pts</span>
+              </div>
+            `;
+          })
           .join("");
       }
 
-      if (btnStartGame) {
-        btnStartGame.disabled = players.length < 2;
-      }
-
-      const msgEl = document.getElementById("host-phase-banner");
+      const msgEl = document.getElementById("host-status-msg");
       if (msgEl) msgEl.textContent = state.lastMessage || "";
 
-      // Affichage conditionnel Lobby vs Jeu
-      const lobbyPanel = document.getElementById("host-lobby");
-      const gamePanel = document.getElementById("host-game");
-      const stagePanel = document.getElementById("host-stage");
-      if (lobbyPanel) lobbyPanel.classList.toggle("hidden", state.status !== "lobby");
-      if (gamePanel) gamePanel.classList.toggle("hidden", state.status === "lobby");
-      if (stagePanel) stagePanel.classList.toggle("hidden", state.status !== "minigame");
-
-      // Affichage du plateau TV
-      const boardContainer = document.getElementById("board-ladders");
-      if (boardContainer && window.PartyBoard && state.status !== "lobby") {
+      // Affichage du plateau TV (échelles & pions)
+      const boardContainer = document.getElementById("host-board");
+      if (boardContainer && window.PartyBoard) {
         const playersWithActive = players.map((p) => ({
           ...p,
           isActive: activePlayer && p.id === activePlayer.id
         }));
         window.PartyBoard.renderBoard(boardContainer, playersWithActive);
       }
+
+      const lobbyPanel = document.getElementById("host-lobby-panel");
+      const mgArea = document.getElementById("host-minigame-area");
+      if (lobbyPanel) lobbyPanel.style.display = state.status === "lobby" ? "block" : "none";
+      if (mgArea) mgArea.style.display = state.status === "minigame" ? "block" : "none";
     });
 
     // Écoute des actions de tour (lancer de dé)
@@ -225,7 +208,7 @@
       await roomRef.child(`players/${activePlayer.id}/tile`).set(tileIdx);
     });
 
-    const tileInfo = window.PartyBoard.getTileInfo(finalTile);
+    const tileInfo = window.PartyBoard.getTileInfo(finalTile, activePlayer.colorKey || "red");
 
     // Case spéciale éventuelle
     if (tileInfo.type === "bonus" || tileInfo.type === "trap" || tileInfo.type === "event") {
@@ -247,13 +230,13 @@
     if (finalTile >= maxTile) {
       await roomRef.update({
         status: "finished",
-        lastMessage: `🏆 ${activePlayer.name} atteint l'arrivée ! Fin de la partie !`
+        lastMessage: `🏆 ${activePlayer.name} atteint le sommet ! Fin de la partie !`
       });
       if (window.PartyAudio && window.PartyAudio.win) window.PartyAudio.win();
       return;
     }
 
-    // Lancement du mini-jeu (dernier de la pioche)
+    // Lancement du mini-jeu
     const played = currentRoomState.playedMinigames || [];
     const { selected } = window.PartyMiniGames.pickMiniGame(played);
 
@@ -315,8 +298,8 @@
         .set({
           id: playerId,
           name,
-          color: colorKey,
-          colorHex,
+          colorKey,
+          color: colorHex,
           tile: 0,
           score: 0,
           order: existingPlayers.length
@@ -329,10 +312,9 @@
   }
 
   function listenPlayerRoom() {
-    const nameEl = document.getElementById("player-name-display");
-    const dotEl = document.getElementById("player-color-dot");
-    const posEl = document.getElementById("player-pos-display");
-    const controlsEl = document.getElementById("player-controller");
+    const infoEl = document.getElementById("player-info");
+    const controlsEl = document.getElementById("player-controls");
+    const mgBox = document.getElementById("player-minigame-area");
 
     roomRef.on("value", (snap) => {
       const state = snap.val();
@@ -344,18 +326,21 @@
       const activePlayer = players[state.turnIndex % Math.max(1, players.length)];
       const isMyTurn = activePlayer && activePlayer.id === playerId;
 
-      if (me) {
-        if (nameEl) nameEl.textContent = me.name;
-        if (dotEl) dotEl.style.backgroundColor = me.colorHex || "#fff";
-        if (posEl) posEl.textContent = me.tile ?? 0;
+      if (infoEl && me) {
+        infoEl.innerHTML = `
+          <div class="player-badge" style="background:${me.color || "#ef4444"}">${me.name}</div>
+          <div class="player-score">Score : <b>${me.score ?? 0}</b> pts | Échelon : <b>${me.tile ?? 0}</b>/20</div>
+        `;
       }
 
       if (state.status === "lobby") {
         if (controlsEl) controlsEl.innerHTML = `<p>En attente du lancement sur la TV...</p>`;
+        if (mgBox) mgBox.innerHTML = "";
         return;
       }
 
       if (state.status === "minigame" && state.minigame) {
+        if (controlsEl) controlsEl.innerHTML = "";
         const mgDef = window.PartyMiniGames.getMiniGameById(state.minigame.id);
         window.PartyMiniGames.renderPlayerMiniGame(mgDef, state.minigame, {
           roomRef,
@@ -364,6 +349,8 @@
         return;
       }
 
+      if (mgBox) mgBox.innerHTML = "";
+
       if (state.status === "finished") {
         if (controlsEl) controlsEl.innerHTML = `<h3>🏆 Partie terminée ! Regarde la TV.</h3>`;
         return;
@@ -371,7 +358,7 @@
 
       if (controlsEl) {
         if (isMyTurn && state.turnPhase === "roll") {
-          controlsEl.innerHTML = `<button id="btn-roll-dice" class="btn btn-primary btn-lg">🎲 LANCER LE DÉ</button>`;
+          controlsEl.innerHTML = `<button id="btn-roll-dice" class="btn-primary btn-huge">🎲 LANCER LE DÉ</button>`;
           document.getElementById("btn-roll-dice").onclick = () => {
             if (window.PartyAudio && window.PartyAudio.click) window.PartyAudio.click();
             roomRef.child("turnAction").set({
