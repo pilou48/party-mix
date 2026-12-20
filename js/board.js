@@ -1,9 +1,9 @@
 /* =========================================================
-   PARTY MIX v2.0 — Plateau TV, Pions, Roues & Cases Spéciales
+   PARTY MIX v2.0 — Plateau, Pions, Roue & Cases Spéciales
    ========================================================= */
 
 window.PartyBoard = (() => {
-  const cfg = window.PARTY_CONFIG;
+  const cfg = window.PartyConfig;
 
   function getTileInfo(index) {
     const tiles = cfg.board.tiles || [];
@@ -66,7 +66,7 @@ window.PartyBoard = (() => {
         pawn.className = "board-pawn" + (p.isActive ? " active-pawn" : "");
         pawn.style.left = `${tile.x + off.dx}%`;
         pawn.style.top = `${tile.y + off.dy}%`;
-        pawn.style.backgroundColor = p.color || "#ff4d6d";
+        pawn.style.backgroundColor = p.colorHex || p.color || "#ff4d6d";
         pawn.title = p.name;
 
         const label = document.createElement("span");
@@ -86,7 +86,7 @@ window.PartyBoard = (() => {
     for (let i = 0; i < steps; i++) {
       if (current >= maxTile) break;
       current += 1;
-      if (window.PartyAudio) window.PartyAudio.step();
+      if (window.PartyAudio && window.PartyAudio.step) window.PartyAudio.step();
       if (typeof onStep === "function") {
         await onStep(current, i + 1, steps);
       }
@@ -105,7 +105,7 @@ window.PartyBoard = (() => {
     wheelEl.style.transform = `rotate(${finalAngle}deg)`;
 
     const tickInterval = setInterval(() => {
-      if (window.PartyAudio) window.PartyAudio.wheelTick();
+      if (window.PartyAudio && window.PartyAudio.wheelTick) window.PartyAudio.wheelTick();
     }, 180);
 
     await new Promise((r) => setTimeout(r, durationMs));
@@ -129,13 +129,13 @@ window.PartyBoard = (() => {
     const effects = {};
 
     if (tileType === "bonus") {
-      if (window.PartyAudio) window.PartyAudio.bonus();
+      if (window.PartyAudio && window.PartyAudio.bonus) window.PartyAudio.bonus();
       effects[activePlayerId] = picked.points ?? 2;
     } else if (tileType === "trap") {
-      if (window.PartyAudio) window.PartyAudio.trap();
+      if (window.PartyAudio && window.PartyAudio.trap) window.PartyAudio.trap();
       effects[activePlayerId] = picked.points ?? -2;
     } else if (tileType === "event") {
-      if (window.PartyAudio) window.PartyAudio.event();
+      if (window.PartyAudio && window.PartyAudio.event) window.PartyAudio.event();
       if (picked.target === "all") {
         players.forEach((p) => {
           effects[p.id] = picked.points ?? 1;
