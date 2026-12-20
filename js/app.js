@@ -1,9 +1,11 @@
 /* =========================================================
    PARTY MIX v2.0 — Orchestrateur Principal (TV Hôte & Mobile)
+   Lot 1 : cases spéciales réelles, barème, victoire ex æquo
    ========================================================= */
 
 (() => {
   const cfg = window.PartyConfig;
+  const MAX_POS = (cfg.board && cfg.board.maxPos) || 20;
 
   if (!firebase.apps.length) {
     firebase.initializeApp(cfg.firebase);
@@ -41,8 +43,12 @@
 
   function getPlayersArray(playersObj) {
     if (!playersObj) return [];
-    return Object.values(playersObj).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+    return Object.values(playersObj)
+      .filter((p) => p && p.id)
+      .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
   }
+
+  const clamp = (v) => Math.max(0, Math.min(MAX_POS, v));
 
   /* =========================================================
      ACCUEIL & SÉLECTEUR DE COULEUR
@@ -54,7 +60,6 @@
   const inputPlayerColor = document.getElementById("input-player-color");
   const colorPickerEl = document.getElementById("color-picker");
 
-  // Générer les 10 pastilles de couleur d'échelle
   if (colorPickerEl && cfg.colors) {
     const colorKeys = Object.keys(cfg.colors);
     colorPickerEl.innerHTML = "";
@@ -71,7 +76,6 @@
       btn.style.cursor = "pointer";
       btn.title = c.label;
       btn.dataset.color = key;
-
       btn.onclick = () => {
         colorPickerEl.querySelectorAll(".color-swatch").forEach((b) => {
           b.classList.remove("selected");
@@ -88,9 +92,7 @@
 
   const urlParams = new URLSearchParams(window.location.search);
   const urlRoom = urlParams.get("room");
-  if (urlRoom && inputRoomCode) {
-    inputRoomCode.value = urlRoom.toUpperCase();
-  }
+  if (urlRoom && inputRoomCode) inputRoomCode.value = urlRoom.toUpperCase();
 
   if (btnCreateRoom) {
     btnCreateRoom.onclick = () => {
@@ -115,7 +117,7 @@
   }
 
   /* =========================================================
-     MODE HÔTE (TV / TABLETTE)
+     MODE HÔTE (TV)
      ========================================================= */
   function startAsHost() {
     role = "host";
@@ -129,7 +131,8 @@
       turnPhase: "roll",
       playedMinigames: [],
       lastMessage: "En attente des joueurs...",
-      createdAt: Date.now()
+      createdAt: Date.now(),
+      _init: true
     };
 
     roomRef.set(initialState).then(() => {
@@ -184,88 +187,15 @@
       };
     }
 
-    if (btnHostReplay) {
-      btnHostReplay.onclick = () => window.location.reload();
-    }
+    if (btnHostReplay) btnHostReplay.onclick = () => window.location.reload();
 
     roomRef.on("value", (snap) => {
       const state = snap.val();
       if (!state) return;
       currentRoomState = state;
-
-      const players = getPlayersArray(state.players);
-      const activePlayer = players[state.turnIndex % Math.max(1, players.length)];
-
-      // Bandeau supérieur
-      const bannerEl = document.getElementById("host-phase-banner");
-      if (bannerEl) bannerEl.textContent = state.lastMessage || "";
-
-      // Lobby vs Partie
-      const lobbyEl = document.getElementById("host-lobby");
-      const gameEl = document.getElementById("host-game");
-      const stageEl = document.getElementById("host-stage");
-      const gameoverEl = document.getElementById("host-gameover");
-
-      if (state.status === "lobby") {
-        if (lobbyEl) lobbyEl.classList.remove("hidden");
-        if (gameEl) gameEl.classList.add("hidden");
-
-        const countEl = document.getElementById("host-player-count");
-        if (countEl) countEl.textContent = players.length;
-
-        const listEl = document.getElementById("host-lobby-players");
-        if (listEl) {
-          listEl.innerHTML = players
-            .map(
-              (p) => `
-              <li class="lobby-player-item" style="border-left: 6px solid ${p.color || "#ef4444"}">
-                <strong>${p.name}</strong> (${cfg.colors[p.colorKey]?.label || p.colorKey})
-              </li>
-            `
-            )
-            .join("");
-        }
-
-        if (btnHostStart) btnHostStart.disabled = players.length < 2;
-      } else {
-        if (lobbyEl) lobbyEl.classList.add("hidden");
-        if (gameEl) gameEl.classList.remove("hidden");
-      }
-
-      // Affichage du plateau (échelles + pions)
-      const boardLadders = document.getElementById("board-ladders");
-      if (boardLadders && window.PartyBoard && state.status !== "lobby") {
-        const playersWithActive = players.map((p) => ({
-          ...p,
-          isActive: activePlayer && p.id === activePlayer.id
-        }));
-        window.PartyBoard.renderBoard(boardLadders, playersWithActive);
-      }
-
-      // Scène mini-jeu
-      if (stageEl) {
-        if (state.status === "minigame") stageEl.classList.remove("hidden");
-        else stageEl.classList.add("hidden");
-      }
-
-      // Fin de partie
-      if (gameoverEl) {
-        if (state.status === "finished") {
-          gameoverEl.classList.remove("hidden");
-          const rankingEl = document.getElementById("gameover-ranking");
-          if (rankingEl) {
-            const sorted = [...players].sort((a, b) => (b.tile ?? 0) - (a.tile ?? 0));
-            rankingEl.innerHTML = sorted
-              .map((p) => `<li><strong>${p.name}</strong> — Échelon ${p.tile ?? 0}/20 (${p.score ?? 0} pts)</li>`)
-              .join("");
-          }
-        } else {
-          gameoverEl.classList.add("hidden");
-        }
-      }
+      renderHost(state);
     });
 
-    // Écoute du lancer de dé
     roomRef.child("turnAction").on("value", async (snap) => {
       const action = snap.val();
       if (!action || !currentRoomState) return;
@@ -276,52 +206,162 @@
     });
   }
 
+  function renderHost(state) {
+    const players = getPlayersArray(state.players);
+    const activePlayer = players[state.turnIndex % Math.max(1, players.length)];
+
+    const bannerEl = document.getElementById("host-phase-banner");
+    if (bannerEl) bannerEl.textContent = state.lastMessage || "";
+
+    const lobbyEl = document.getElementById("host-lobby");
+    const gameEl = document.getElementById("host-game");
+    const stageEl = document.getElementById("host-stage");
+    const gameoverEl = document.getElementById("host-gameover");
+    const btnHostStart = document.getElementById("btn-host-start");
+
+    if (state.status === "lobby") {
+      if (lobbyEl) lobbyEl.classList.remove("hidden");
+      if (gameEl) gameEl.classList.add("hidden");
+
+      const countEl = document.getElementById("host-player-count");
+      if (countEl) countEl.textContent = players.length;
+
+      const listEl = document.getElementById("host-lobby-players");
+      if (listEl) {
+        listEl.innerHTML = players
+          .map(
+            (p) => `
+            <li class="lobby-player-item" style="border-left: 6px solid ${p.color || "#ef4444"}">
+              <strong>${p.name}</strong> (${cfg.colors[p.colorKey]?.label || p.colorKey})
+            </li>`
+          )
+          .join("");
+      }
+      if (btnHostStart) btnHostStart.disabled = players.length < 2;
+    } else {
+      if (lobbyEl) lobbyEl.classList.add("hidden");
+      if (gameEl) gameEl.classList.remove("hidden");
+    }
+
+    const boardLadders = document.getElementById("board-ladders");
+    if (boardLadders && window.PartyBoard && state.status !== "lobby") {
+      const playersWithActive = players.map((p) => ({
+        ...p,
+        isActive: activePlayer && p.id === activePlayer.id
+      }));
+      window.PartyBoard.renderBoard(boardLadders, playersWithActive);
+    }
+
+    if (stageEl) {
+      if (state.status === "minigame") stageEl.classList.remove("hidden");
+      else stageEl.classList.add("hidden");
+    }
+
+    if (gameoverEl) {
+      if (state.status === "finished") {
+        gameoverEl.classList.remove("hidden");
+        const rankingEl = document.getElementById("gameover-ranking");
+        if (rankingEl) {
+          const sorted = [...players].sort((a, b) => (b.tile ?? 0) - (a.tile ?? 0));
+          rankingEl.innerHTML = sorted
+            .map((p) => `<li><strong>${p.name}</strong> — Échelon ${p.tile ?? 0}/${MAX_POS} (${p.score ?? 0} pts)</li>`)
+            .join("");
+        }
+      } else {
+        gameoverEl.classList.add("hidden");
+      }
+    }
+  }
+
+  /* =========================================================
+     TOUR DE JEU (phases 1 à 6 du cahier des charges)
+     ========================================================= */
   async function handleHostRoll() {
     try {
-      const players = getPlayersArray(currentRoomState.players);
-      const activePlayer = players[currentRoomState.turnIndex % players.length];
+      const state = currentRoomState;
+      const players = getPlayersArray(state.players);
+      const activePlayer = players[state.turnIndex % players.length];
       if (!activePlayer) return;
 
+      // 1. Lancer de dé
       const dice = Math.floor(Math.random() * 6) + 1;
       await roomRef.update({
         turnPhase: "moving",
         lastMessage: `🎲 ${activePlayer.name} a fait un ${dice} !`
       });
 
+      // 2. Déplacement animé case par case
       const startTile = activePlayer.tile ?? 0;
       const finalTile = await window.PartyBoard.animateMove(startTile, dice, async (tileIdx) => {
         await roomRef.child(`players/${activePlayer.id}/tile`).set(tileIdx);
       });
 
-      const tileInfo = window.PartyBoard.getTileInfo(finalTile, activePlayer.colorKey || "red");
+      // 3. Résolution de la case d'arrivée (mini-roue si spéciale)
+      const updates = {};
+      const positions = {};
+      players.forEach((p) => (positions[p.id] = p.tile ?? 0));
+      positions[activePlayer.id] = finalTile;
 
-      // Case spéciale éventuelle
+      const scores = {};
+      players.forEach((p) => (scores[p.id] = p.score ?? 0));
+      const flags = {};
+      players.forEach((p) => (flags[p.id] = { shield: !!p.shield, doubleNext: !!p.doubleNext, noBetNext: !!p.noBetNext }));
+
+      const tileInfo = window.PartyBoard.getTileInfo(finalTile, activePlayer.colorKey || "red");
+      let wheelResult = null;
       if (tileInfo.type === "bonus" || tileInfo.type === "trap" || tileInfo.type === "event") {
-        const res = window.PartyBoard.resolveSpecialTile(tileInfo.type, players, activePlayer.id);
-        const updates = {};
-        Object.entries(res.effects).forEach(([pid, delta]) => {
-          const p = currentRoomState.players[pid];
-          if (p) updates[`players/${pid}/score`] = Math.max(0, (p.score ?? 0) + delta);
-        });
-        updates.lastMessage = `${res.title} : ${res.description}`;
-        await roomRef.update(updates);
+        wheelResult = window.PartyBoard.resolveSpecialTile(tileInfo.type, players, activePlayer.id);
+        if (wheelResult) {
+          Object.entries(wheelResult.positions || {}).forEach(([pid, pos]) => (positions[pid] = clamp(pos)));
+          Object.entries(wheelResult.scores || {}).forEach(([pid, s]) => (scores[pid] = s));
+          Object.entries(wheelResult.flags || {}).forEach(([pid, f]) => (flags[pid] = { ...flags[pid], ...f }));
+          updates.lastMessage = `${wheelResult.title} : ${wheelResult.description}`;
+        }
         await new Promise((r) => setTimeout(r, 2000));
       }
 
-      // Victoire si sommet atteint
-      const maxTile = cfg.board.maxPos || 20;
-      if (finalTile >= maxTile) {
+      // Rebond : une seule fois par joueur et par manche (garde-fou)
+      const rebounded = new Set();
+      if (wheelResult && wheelResult.rebounds) {
+        for (const r of wheelResult.rebounds) {
+          if (rebounded.has(r.playerId)) continue;
+          rebounded.add(r.playerId);
+          const pinfo = window.PartyBoard.getTileInfo(positions[r.playerId], players.find((p) => p.id === r.playerId)?.colorKey || "red");
+          if (pinfo.type !== "normal") {
+            const sub = window.PartyBoard.resolveSpecialTile(pinfo.type, players, activePlayer.id);
+            if (sub) {
+              Object.entries(sub.positions || {}).forEach(([pid, pos]) => (positions[pid] = clamp(pos)));
+              Object.entries(sub.scores || {}).forEach(([pid, s]) => (scores[pid] = s));
+            }
+          }
+        }
+      }
+
+      // 4. Écriture de l'état plateau (positions, points, drapeaux)
+      players.forEach((p) => {
+        updates[`players/${p.id}/tile`] = clamp(positions[p.id]);
+        updates[`players/${p.id}/score`] = Math.max(0, scores[p.id] ?? p.score ?? 0);
+        updates[`players/${p.id}/shield`] = !!flags[p.id].shield;
+        updates[`players/${p.id}/doubleNext`] = !!flags[p.id].doubleNext;
+        updates[`players/${p.id}/noBetNext`] = !!flags[p.id].noBetNext;
+      });
+      await roomRef.update(updates);
+
+      // 5. Victoire (ex æquo si plusieurs atteignent MAX_POS)
+      const winners = players.filter((p) => clamp(positions[p.id]) >= MAX_POS);
+      if (winners.length > 0) {
+        const names = winners.map((w) => w.name).join(" et ");
         await roomRef.update({
           status: "finished",
-          lastMessage: `🏆 ${activePlayer.name} atteint le sommet ! Fin de la partie !`
+          lastMessage: winners.length > 1 ? `🏆 Victoire partagée : ${names} !` : `🏆 ${names} atteint le sommet !`
         });
         if (window.PartyAudio && window.PartyAudio.win) window.PartyAudio.win();
         return;
       }
 
-      // Lancer le mini-jeu si le module est disponible, sinon passer au joueur suivant
+      // 6. Mini-jeu (si module disponible), sinon tour suivant
       if (window.PartyMiniGames && window.PartyMiniGames.pickMiniGame) {
-        const played = currentRoomState.playedMinigames || [];
+        const played = state.playedMinigames || [];
         const { selected } = window.PartyMiniGames.pickMiniGame(played);
 
         await roomRef.update({
@@ -336,30 +376,12 @@
           { roomRef, players, activePlayerId: activePlayer.id },
           {
             onFinish: async (scoresDelta, summaryText) => {
-              const updates = {};
-              players.forEach((p) => {
-                const delta = scoresDelta[p.id] || 0;
-                updates[`players/${p.id}/score`] = Math.max(0, (p.score ?? 0) + delta);
-              });
-              const nextTurn = (currentRoomState.turnIndex + 1) % players.length;
-              const nextPlayer = players[nextTurn];
-              updates.status = "playing";
-              updates.turnIndex = nextTurn;
-              updates.turnPhase = "roll";
-              updates.lastMessage = `${summaryText} — Tour de ${nextPlayer.name} !`;
-              await roomRef.update(updates);
+              await applyMinigameResults(players, activePlayer.id, scoresDelta, summaryText);
             }
           }
         );
       } else {
-        const nextTurn = (currentRoomState.turnIndex + 1) % players.length;
-        const nextPlayer = players[nextTurn];
-        await roomRef.update({
-          status: "playing",
-          turnIndex: nextTurn,
-          turnPhase: "roll",
-          lastMessage: `C'est au tour de ${nextPlayer.name} de lancer le dé !`
-        });
+        await goToNextTurn(players, summary = null);
       }
     } catch (err) {
       console.error("Erreur pendant le tour :", err);
@@ -372,6 +394,58 @@
         lastMessage: `Tour suivant : ${players[nextTurn]?.name || "..."}`
       });
     }
+  }
+
+  /* ---------- Barème : +2 / +1 / 0 / -1 avec principe de non-cumul ---------- */
+  async function applyMinigameResults(players, activeId, scoresDelta, summaryText) {
+    const updates = {};
+    players.forEach((p) => {
+      let delta = scoresDelta[p.id] || 0;
+
+      // Pari raté (-1) : annulé si Bouclier, consommé
+      if (delta === -1 && p.shield) {
+        delta = 0;
+        updates[`players/${p.id}/shield`] = false;
+      }
+      // Double Mise : +1 bonus si gain positif, puis consommé
+      if (delta > 0 && p.doubleNext) {
+        delta += 1;
+        updates[`players/${p.id}/doubleNext`] = false;
+      }
+
+      const newTile = clamp((p.tile ?? 0) + delta);
+      updates[`players/${p.id}/tile`] = newTile;
+      updates[`players/${p.id}/score`] = (p.score ?? 0) + Math.max(0, delta);
+    });
+
+    // Victoire ex æquo après mini-jeu
+    const after = players.map((p) => ({ ...p, tile: updates[`players/${p.id}/tile`] }));
+    const winners = after.filter((p) => p.tile >= MAX_POS);
+    if (winners.length > 0) {
+      const names = winners.map((w) => w.name).join(" et ");
+      await roomRef.update({
+        ...updates,
+        status: "finished",
+        lastMessage: winners.length > 1 ? `🏆 Victoire partagée : ${names} !` : `🏆 ${names} atteint le sommet !`
+      });
+      if (window.PartyAudio && window.PartyAudio.win) window.PartyAudio.win();
+      return;
+    }
+
+    await goToNextTurn(players, summaryText, updates);
+  }
+
+  async function goToNextTurn(players, summaryText = null, extraUpdates = {}) {
+    const nextTurn = (currentRoomState.turnIndex + 1) % players.length;
+    const nextPlayer = players[nextTurn];
+    const prefix = summaryText ? `${summaryText} — ` : "";
+    await roomRef.update({
+      ...extraUpdates,
+      status: "playing",
+      turnIndex: nextTurn,
+      turnPhase: "roll",
+      lastMessage: `${prefix}Tour de ${nextPlayer.name} !`
+    });
   }
 
   /* =========================================================
@@ -404,6 +478,9 @@
           color: colorHex,
           tile: 0,
           score: 0,
+          shield: false,
+          doubleNext: false,
+          noBetNext: false,
           order: existingPlayers.length
         })
         .then(() => {
@@ -420,9 +497,7 @@
     const ctrlEl = document.getElementById("player-controller");
     const btnLeave = document.getElementById("btn-player-leave");
 
-    if (btnLeave) {
-      btnLeave.onclick = () => window.location.reload();
-    }
+    if (btnLeave) btnLeave.onclick = () => window.location.reload();
 
     roomRef.on("value", (snap) => {
       const state = snap.val();
@@ -449,10 +524,7 @@
 
       if (state.status === "minigame" && state.minigame && window.PartyMiniGames) {
         const mgDef = window.PartyMiniGames.getMiniGameById(state.minigame.id);
-        window.PartyMiniGames.renderPlayerMiniGame(mgDef, state.minigame, {
-          roomRef,
-          playerId
-        });
+        window.PartyMiniGames.renderPlayerMiniGame(mgDef, state.minigame, { roomRef, playerId });
         return;
       }
 
@@ -467,15 +539,10 @@
             <button id="btn-roll-dice" class="btn btn-primary btn-lg" style="font-size:1.4rem; padding:20px 32px;">
               🎲 LANCER LE DÉ
             </button>
-          </div>
-        `;
+          </div>`;
         document.getElementById("btn-roll-dice").onclick = () => {
           if (window.PartyAudio && window.PartyAudio.click) window.PartyAudio.click();
-          roomRef.child("turnAction").set({
-            type: "roll",
-            playerId,
-            at: Date.now()
-          });
+          roomRef.child("turnAction").set({ type: "roll", playerId, at: Date.now() });
           ctrlEl.innerHTML = `<div class="controller-placeholder"><p>Lancer en cours...</p></div>`;
         };
       } else {
