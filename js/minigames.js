@@ -3,8 +3,8 @@
    ========================================================= */
 
 window.PartyMiniGames = (() => {
-  const cfg = window.PARTY_CONFIG;
-  const data = window.PARTY_DATA;
+  const cfg = window.PartyConfig || window.PARTY_CONFIG || {};
+  const data = window.PartyData || window.PARTY_DATA || {};
 
   let activeTimer = null;
   let activeInterval = null;
@@ -21,10 +21,10 @@ window.PartyMiniGames = (() => {
   }
 
   function getMiniGameById(id) {
-    return (cfg.minigames || []).find((m) => m.id === id) || cfg.minigames[0];
+    return (cfg.minigames || []).find((m) => m.id === id) || (cfg.minigames || [])[0];
   }
 
-  // Tirage de 3 mini-jeux non encore joués (ou reset si épuisés)
+  // Tirage de 3 mini-jeux non encore joués (reset si épuisés)
   // Règle confirmée : pas de choix, on joue automatiquement le dernier de la pioche
   function pickMiniGame(playedIds = []) {
     let pool = (cfg.minigames || []).filter((m) => !playedIds.includes(m.id));
@@ -46,7 +46,7 @@ window.PartyMiniGames = (() => {
     const { onFinish } = callbacks;
 
     const hostBox = document.getElementById("host-minigame-area");
-    if (!hostBox) return;
+    if (!hostBox || !miniGame) return;
 
     const scores = {};
     players.forEach((p) => (scores[p.id] = 0));
@@ -54,7 +54,6 @@ window.PartyMiniGames = (() => {
     const durationSec = miniGame.duration || 15;
     let timeLeft = durationSec;
 
-    // État initial spécifique selon le mini-jeu
     const mgState = {
       id: miniGame.id,
       startedAt: Date.now(),
@@ -64,12 +63,13 @@ window.PartyMiniGames = (() => {
     };
 
     if (miniGame.id === "bomb") {
-      // Une seule explosion entre 6s et 12s
       mgState.data.holderId = activePlayerId;
       mgState.data.explodeAt = Date.now() + (6000 + Math.floor(Math.random() * 6000));
       mgState.data.exploded = false;
     } else if (miniGame.id === "quiz") {
-      const qs = data.quizQuestions || [];
+      const qs = data.quizQuestions || [
+        { q: "Combien font 7 x 8 ?", choices: ["54", "56", "58", "64"], answer: 1 }
+      ];
       mgState.data.question = qs[Math.floor(Math.random() * qs.length)];
       mgState.data.winnerId = null;
     } else if (miniGame.id === "reflex") {
@@ -78,8 +78,7 @@ window.PartyMiniGames = (() => {
     } else if (miniGame.id === "roulette") {
       mgState.data.target = Math.floor(Math.random() * 4);
     } else if (miniGame.id === "memory") {
-      const seq = Array.from({ length: 4 }, () => Math.floor(Math.random() * 4));
-      mgState.data.sequence = seq;
+      mgState.data.sequence = Array.from({ length: 4 }, () => Math.floor(Math.random() * 4));
     }
 
     roomRef.child("minigame").set(mgState);
@@ -97,7 +96,6 @@ window.PartyMiniGames = (() => {
 
     renderHostUI(`<div class="mg-waiting">Les joueurs jouent sur leurs téléphones...</div>`);
 
-    // Écoute des actions joueurs
     const actionsRef = roomRef.child("minigameActions");
     actionsRef.remove();
 
@@ -115,7 +113,7 @@ window.PartyMiniGames = (() => {
             const next = others[Math.floor(Math.random() * others.length)];
             mgState.data.holderId = next.id;
             roomRef.child("minigame/data/holderId").set(next.id);
-            if (window.PartyAudio) window.PartyAudio.click();
+            if (window.PartyAudio && window.PartyAudio.click) window.PartyAudio.click();
             renderHostUI(`<div class="mg-highlight">💣 La bombe est chez <b>${next.name}</b> !</div>`);
           }
         }
@@ -141,12 +139,10 @@ window.PartyMiniGames = (() => {
           }
         }
       } else {
-        // Mini-jeux basés sur un score ou une valeur envoyée par le joueur
         playerResults[pid] = action.value ?? 1;
       }
     });
 
-    // Boucle de mise à jour (250ms)
     activeInterval = setInterval(() => {
       const now = Date.now();
       const elapsed = Math.floor((now - mgState.startedAt) / 1000);
@@ -155,15 +151,11 @@ window.PartyMiniGames = (() => {
       const timerEl = document.getElementById("mg-time-left");
       if (timerEl) timerEl.textContent = timeLeft;
 
-      // Gestion spécifique Bombe
       if (miniGame.id === "bomb" && !mgState.data.exploded && now >= mgState.data.explodeAt) {
         mgState.data.exploded = true;
         const loserId = mgState.data.holderId;
-        if (window.PartyAudio) window.PartyAudio.trap();
+        if (window.PartyAudio && window.PartyAudio.trap) window.PartyAudio.trap();
 
-        // Règle confirmée :
-        // - Joueur actif : +2 s'il survit, -2 s'il explose
-        // - Joueur qui explose : -2, les autres : 0
         players.forEach((p) => {
           if (p.id === loserId) {
             scores[p.id] = -2;
@@ -185,7 +177,6 @@ window.PartyMiniGames = (() => {
       }
 
       if (timeLeft <= 0) {
-        // Calcul des scores par défaut si non déjà attribués
         if (miniGame.id !== "bomb" && miniGame.id !== "quiz" && miniGame.id !== "reflex") {
           const entries = Object.entries(playerResults);
           if (entries.length > 0) {
@@ -219,11 +210,13 @@ window.PartyMiniGames = (() => {
      ========================================================= */
   function renderPlayerMiniGame(miniGame, mgState, state) {
     const { roomRef, playerId } = state;
-    const box = document.getElementById("player-minigame-area");
-    if (!box) return;
+    const box =
+      document.getElementById("player-minigame-area") ||
+      document.getElementById("player-controller");
+    if (!box || !miniGame) return;
 
     const sendAction = (type, value = 1) => {
-      if (window.PartyAudio) window.PartyAudio.click();
+      if (window.PartyAudio && window.PartyAudio.click) window.PartyAudio.click();
       roomRef.child("minigameActions").push({
         playerId,
         type,
@@ -237,12 +230,11 @@ window.PartyMiniGames = (() => {
       return;
     }
 
-    // Interfaces spécifiques par mini-jeu
     if (miniGame.id === "bomb") {
       const hasBomb = mgState.data?.holderId === playerId;
       box.innerHTML = hasBomb
         ? `<div class="mg-bomb-alert">💣 TU AS LA BOMBE !</div>
-           <button id="btn-pass-bomb" class="btn-primary btn-huge">PASSER LA BOMBE !</button>`
+           <button id="btn-pass-bomb" class="btn btn-primary btn-lg">PASSER LA BOMBE !</button>`
         : `<div class="mg-safe">😌 Tu n'as pas la bombe... pour l'instant.</div>`;
       const btn = document.getElementById("btn-pass-bomb");
       if (btn) btn.onclick = () => sendAction("pass");
@@ -256,7 +248,7 @@ window.PartyMiniGames = (() => {
         <p class="mg-quiz-q">${q.q}</p>
         <div class="mg-quiz-choices">
           ${q.choices
-            .map((c, idx) => `<button class="btn-choice" data-idx="${idx}">${c}</button>`)
+            .map((c, idx) => `<button class="btn btn-secondary btn-choice" data-idx="${idx}">${c}</button>`)
             .join("")}
         </div>
       `;
@@ -272,7 +264,7 @@ window.PartyMiniGames = (() => {
     if (miniGame.id === "reflex") {
       const isGo = Boolean(mgState.data?.go);
       box.innerHTML = `
-        <button id="btn-reflex" class="btn-huge ${isGo ? "btn-go" : "btn-wait"}">
+        <button id="btn-reflex" class="btn btn-lg ${isGo ? "btn-primary" : "btn-secondary"}">
           ${isGo ? "🟢 TAPEZ MAINTENANT !" : "🔴 ATTENDEZ LE VERT..."}
         </button>
       `;
@@ -283,13 +275,14 @@ window.PartyMiniGames = (() => {
       return;
     }
 
-    // Interface générique réactive pour les autres mini-jeux (tap, spam, choix, timing)
     let count = 0;
     box.innerHTML = `
-      <h3>${miniGame.icon || "🎮"} ${miniGame.name}</h3>
-      <p>${miniGame.description || ""}</p>
-      <div class="mg-counter">Score : <span id="mg-local-score">0</span></div>
-      <button id="btn-mg-action" class="btn-primary btn-huge">TAPER !</button>
+      <div class="controller-placeholder">
+        <h3>${miniGame.icon || "🎮"} ${miniGame.name}</h3>
+        <p>${miniGame.description || ""}</p>
+        <div class="mg-counter">Score : <span id="mg-local-score">0</span></div>
+        <button id="btn-mg-action" class="btn btn-primary btn-lg">TAPER !</button>
+      </div>
     `;
     document.getElementById("btn-mg-action").onclick = () => {
       count += 1;
