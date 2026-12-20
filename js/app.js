@@ -131,8 +131,7 @@
       turnPhase: "roll",
       playedMinigames: [],
       lastMessage: "En attente des joueurs...",
-      createdAt: Date.now(),
-      _init: true
+      createdAt: Date.now()
     };
 
     roomRef.set(initialState).then(() => {
@@ -170,6 +169,7 @@
           return;
         }
         if (window.PartyAudio && window.PartyAudio.start) window.PartyAudio.start();
+        if (window.PartyBoard && window.PartyBoard.resetHistory) window.PartyBoard.resetHistory();
         roomRef.update({
           status: "playing",
           turnIndex: 0,
@@ -274,7 +274,7 @@
   }
 
   /* =========================================================
-     TOUR DE JEU (phases 1 à 6 du cahier des charges)
+     TOUR DE JEU (phases du cahier des charges)
      ========================================================= */
   async function handleHostRoll() {
     try {
@@ -297,7 +297,6 @@
       });
 
       // 3. Résolution de la case d'arrivée (mini-roue si spéciale)
-      const updates = {};
       const positions = {};
       players.forEach((p) => (positions[p.id] = p.tile ?? 0));
       positions[activePlayer.id] = finalTile;
@@ -305,11 +304,14 @@
       const scores = {};
       players.forEach((p) => (scores[p.id] = p.score ?? 0));
       const flags = {};
-      players.forEach((p) => (flags[p.id] = { shield: !!p.shield, doubleNext: !!p.doubleNext, noBetNext: !!p.noBetNext }));
+      players.forEach((p) => {
+        flags[p.id] = { shield: !!p.shield, doubleNext: !!p.doubleNext, noBetNext: !!p.noBetNext };
+      });
 
+      const updates = {};
       const tileInfo = window.PartyBoard.getTileInfo(finalTile, activePlayer.colorKey || "red");
       let wheelResult = null;
-      if (tileInfo.type === "bonus" || tileInfo.type === "trap" || tileInfo.type === "event") {
+      if (tileInfo.type !== "normal") {
         wheelResult = window.PartyBoard.resolveSpecialTile(tileInfo.type, players, activePlayer.id);
         if (wheelResult) {
           Object.entries(wheelResult.positions || {}).forEach(([pid, pos]) => (positions[pid] = clamp(pos)));
@@ -320,13 +322,14 @@
         await new Promise((r) => setTimeout(r, 2000));
       }
 
-      // Rebond : une seule fois par joueur et par manche (garde-fou)
+      // Rebond : une seule fois par joueur et par manche (positions déjà à jour)
       const rebounded = new Set();
       if (wheelResult && wheelResult.rebounds) {
         for (const r of wheelResult.rebounds) {
           if (rebounded.has(r.playerId)) continue;
           rebounded.add(r.playerId);
-          const pinfo = window.PartyBoard.getTileInfo(positions[r.playerId], players.find((p) => p.id === r.playerId)?.colorKey || "red");
+          const owner = players.find((p) => p.id === r.playerId);
+          const pinfo = window.PartyBoard.getTileInfo(positions[r.playerId], owner?.colorKey || "red");
           if (pinfo.type !== "normal") {
             const sub = window.PartyBoard.resolveSpecialTile(pinfo.type, players, activePlayer.id);
             if (sub) {
@@ -371,17 +374,18 @@
           lastMessage: `🎮 Mini-jeu : ${selected.name} !`
         });
 
+        const freshPlayers = getPlayersArray(currentRoomState.players);
         window.PartyMiniGames.startHostMiniGame(
           selected,
-          { roomRef, players, activePlayerId: activePlayer.id },
+          { roomRef, players: freshPlayers, activePlayerId: activePlayer.id },
           {
             onFinish: async (scoresDelta, summaryText) => {
-              await applyMinigameResults(players, activePlayer.id, scoresDelta, summaryText);
+              await applyMinigameResults(freshPlayers, scoresDelta, summaryText);
             }
           }
         );
       } else {
-        await goToNextTurn(players, summary = null);
+        await goToNextTurn(players, null);
       }
     } catch (err) {
       console.error("Erreur pendant le tour :", err);
@@ -397,7 +401,7 @@
   }
 
   /* ---------- Barème : +2 / +1 / 0 / -1 avec principe de non-cumul ---------- */
-  async function applyMinigameResults(players, activeId, scoresDelta, summaryText) {
+  async function applyMinigameResults(players, scoresDelta, summaryText) {
     const updates = {};
     players.forEach((p) => {
       let delta = scoresDelta[p.id] || 0;
@@ -419,8 +423,7 @@
     });
 
     // Victoire ex æquo après mini-jeu
-    const after = players.map((p) => ({ ...p, tile: updates[`players/${p.id}/tile`] }));
-    const winners = after.filter((p) => p.tile >= MAX_POS);
+    const winners = players.filter((p) => updates[`players/${p.id}/tile`] >= MAX_POS);
     if (winners.length > 0) {
       const names = winners.map((w) => w.name).join(" et ");
       await roomRef.update({
@@ -436,7 +439,8 @@
   }
 
   async function goToNextTurn(players, summaryText = null, extraUpdates = {}) {
-    const nextTurn = (currentRoomState.turnIndex + 1) % players.length;
+    const current = currentRoomState;
+    const nextTurn = (current.turnIndex + 1) % players.length;
     const nextPlayer = players[nextTurn];
     const prefix = summaryText ? `${summaryText} — ` : "";
     await roomRef.update({
@@ -524,7 +528,10 @@
 
       if (state.status === "minigame" && state.minigame && window.PartyMiniGames) {
         const mgDef = window.PartyMiniGames.getMiniGameById(state.minigame.id);
-        window.PartyMiniGames.renderPlayerMiniGame(mgDef, state.minigame, { roomRef, playerId });
+        window.PartyMiniGames.renderPlayerMiniGame(mgDef, state.minigame, {
+          roomRef,
+          playerId
+        });
         return;
       }
 
@@ -539,10 +546,15 @@
             <button id="btn-roll-dice" class="btn btn-primary btn-lg" style="font-size:1.4rem; padding:20px 32px;">
               🎲 LANCER LE DÉ
             </button>
-          </div>`;
+          </div>
+        `;
         document.getElementById("btn-roll-dice").onclick = () => {
           if (window.PartyAudio && window.PartyAudio.click) window.PartyAudio.click();
-          roomRef.child("turnAction").set({ type: "roll", playerId, at: Date.now() });
+          roomRef.child("turnAction").set({
+            type: "roll",
+            playerId,
+            at: Date.now()
+          });
           ctrlEl.innerHTML = `<div class="controller-placeholder"><p>Lancer en cours...</p></div>`;
         };
       } else {
