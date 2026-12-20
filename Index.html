@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Party Mix - Connexion</title>
+  <style>
+    * { box-sizing: border-box; font-family: 'Segoe UI', system-ui, sans-serif; }
+    body {
+      margin: 0; padding: 20px;
+      background: #1a1025; color: white;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      min-height: 100vh; text-align: center;
+    }
+    .hidden { display: none !important; }
+    h1 { color: #ffde59; margin-bottom: 10px; font-size: 2rem; }
+    .card {
+      background: #2b1b3d; padding: 25px; border-radius: 20px;
+      width: 100%; max-width: 500px; box-shadow: 0 10px 30px rgba(0,0,0,0.4);
+    }
+    button {
+      width: 100%; padding: 16px; margin: 10px 0; border: none; border-radius: 14px;
+      font-size: 1.2rem; font-weight: bold; cursor: pointer; transition: transform 0.1s;
+    }
+    button:active { transform: scale(0.96); }
+    .btn-tv { background: #00d2ff; color: #111; }
+    .btn-pad { background: #ff4b91; color: white; }
+    .btn-buzz { background: #ffde59; color: #111; height: 150px; font-size: 1.8rem; border-radius: 25px; }
+    input {
+      width: 100%; padding: 14px; margin: 8px 0; border-radius: 12px;
+      border: 2px solid #4a306d; background: #1a1025; color: white;
+      font-size: 1.2rem; text-align: center;
+    }
+    .room-code {
+      font-size: 3.5rem; letter-spacing: 8px; font-weight: 900;
+      color: #00d2ff; margin: 10px 0;
+    }
+    .qr-box img { border-radius: 12px; border: 6px solid white; margin: 10px 0; }
+    .players-grid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+      gap: 10px; margin-top: 20px;
+    }
+    .player-badge {
+      background: #3d2757; padding: 12px; border-radius: 12px;
+      font-weight: bold; border: 3px solid transparent; transition: 0.2s;
+    }
+    .player-badge.buzzing {
+      background: #ffde59; color: #111; border-color: white; transform: scale(1.08);
+    }
+  </style>
+</head>
+<body>
+
+  <!-- 1. MENU D'ACCUEIL -->
+  <div id="screen-home" class="card">
+    <h1>🎉 Party Mix</h1>
+    <p>Prototype Étape 1 : Connexion TV & Manettes</p>
+    <button class="btn-tv" onclick="startTV()">📺 Écran TV (Créer une salle)</button>
+    <button class="btn-pad" onclick="showJoin()">📱 Manette (Rejoindre)</button>
+  </div>
+
+  <!-- 2. ÉCRAN TV (HÔTE) -->
+  <div id="screen-tv" class="card hidden" style="max-width: 800px;">
+    <h2>Rejoignez la partie !</h2>
+    <div id="tv-code" class="room-code">----</div>
+    <div class="qr-box">
+      <img id="tv-qr" src="" alt="QR Code" width="160" height="160">
+    </div>
+    <p id="tv-count">Joueurs connectés : 0 / 10</p>
+    <div id="tv-players" class="players-grid"></div>
+  </div>
+
+  <!-- 3. ÉCRAN MANETTE : CONNEXION -->
+  <div id="screen-join" class="card hidden">
+    <h2>📱 Rejoindre</h2>
+    <input id="input-code" type="text" maxlength="4" placeholder="CODE (ex: A1B2)" style="text-transform: uppercase;">
+    <input id="input-name" type="text" maxlength="12" placeholder="Votre Pseudo">
+    <button class="btn-pad" onclick="joinRoom()">C'est parti !</button>
+    <p id="join-error" style="color: #ff6b6b;"></p>
+  </div>
+
+  <!-- 4. ÉCRAN MANETTE : EN JEU -->
+  <div id="screen-pad" class="card hidden">
+    <h2 id="pad-welcome">Joueur</h2>
+    <p>Appuyez sur le bouton pour faire clignoter votre nom sur la TV !</p>
+    <button class="btn-buzz" onclick="sendBuzz()">⚡ BUZZER !</button>
+  </div>
+
+  <script type="module">
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+    import { getDatabase, ref, set, get, onValue, update } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-database.js";
+
+    const firebaseConfig = {
+      apiKey: "AIzaSyCj3jWrSpvUs1M3V-WAmGpE84_FTZpr49Q",
+      authDomain: "game-shot-5e9cf.firebaseapp.com",
+      databaseURL: "https://game-shot-5e9cf-default-rtdb.europe-west1.firebasedatabase.app",
+      projectId: "game-shot-5e9cf",
+      storageBucket: "game-shot-5e9cf.firebasestorage.app",
+      messagingSenderId: "717107411669",
+      appId: "1:717107411669:web:1eefdcbf051dc457be005c"
+    };
+
+    const app = initializeApp(firebaseConfig);
+    const db = getDatabase(app);
+
+    let currentRoom = "";
+    let myPlayerId = "p_" + Math.random().toString(36).substring(2, 8);
+
+    // Si on arrive via le QR Code (?room=ABCD), on ouvre direct l'écran Manette
+    const urlParams = new URLSearchParams(window.location.search);
+    if (urlParams.has("room")) {
+      document.getElementById("input-code").value = urlParams.get("room").toUpperCase();
+      showScreen("screen-join");
+    }
+
+    function showScreen(id) {
+      ["screen-home", "screen-tv", "screen-join", "screen-pad"].forEach(s => {
+        document.getElementById(s).classList.add("hidden");
+      });
+      document.getElementById(id).classList.remove("hidden");
+    }
+
+    // --- LOGIQUE TV ---
+    window.startTV = async function() {
+      const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+      let code = "";
+      for (let i = 0; i < 4; i++) code += chars[Math.floor(Math.random() * chars.length)];
+      currentRoom = code;
+
+      await set(ref(db, `party_rooms/${code}`), {
+        status: "lobby",
+        createdAt: Date.now(),
+        players: {}
+      });
+
+      document.getElementById("tv-code").textContent = code;
+      const joinUrl = window.location.origin + window.location.pathname + "?room=" + code;
+      document.getElementById("tv-qr").src = `https://api.qrserver.com/v1/create-qr-code/?size=160x160&data=${encodeURIComponent(joinUrl)}`;
+
+      showScreen("screen-tv");
+
+      // Écouter les joueurs en temps réel
+      onValue(ref(db, `party_rooms/${code}/players`), (snapshot) => {
+        const players = snapshot.val() || {};
+        const list = Object.values(players);
+        document.getElementById("tv-count").textContent = `Joueurs connectés : ${list.length} / 10`;
+
+        const grid = document.getElementById("tv-players");
+        grid.innerHTML = "";
+        list.forEach(p => {
+          const div = document.createElement("div");
+          div.className = "player-badge" + (p.buzz ? " buzzing" : "");
+          div.textContent = p.name;
+          grid.appendChild(div);
+        });
+      });
+    };
+
+    // --- LOGIQUE MANETTE ---
+    window.showJoin = () => showScreen("screen-join");
+
+    window.joinRoom = async function() {
+      const code = document.getElementById("input-code").value.trim().toUpperCase();
+      const name = document.getElementById("input-name").value.trim();
+      const errEl = document.getElementById("join-error");
+
+      if (code.length !== 4 || !name) {
+        errEl.textContent = "Entrez un code à 4 lettres et un pseudo !";
+        return;
+      }
+
+      const roomSnap = await get(ref(db, `party_rooms/${code}`));
+      if (!roomSnap.exists()) {
+        errEl.textContent = "Salle introuvable !";
+        return;
+      }
+
+      const players = roomSnap.val().players || {};
+      if (Object.keys(players).length >= 10) {
+        errEl.textContent = "La salle est pleine (10 max) !";
+        return;
+      }
+
+      currentRoom = code;
+      await set(ref(db, `party_rooms/${code}/players/${myPlayerId}`), {
+        name: name,
+        buzz: false
+      });
+
+      document.getElementById("pad-welcome").textContent = "🎮 " + name;
+      showScreen("screen-pad");
+    };
+
+    window.sendBuzz = async function() {
+      if (navigator.vibrate) navigator.vibrate(50); // Petite vibration sur Android
+      const playerRef = ref(db, `party_rooms/${currentRoom}/players/${myPlayerId}`);
+      await update(playerRef, { buzz: true });
+      setTimeout(() => update(playerRef, { buzz: false }), 400);
+    };
+  </script>
+</body>
+</html>
