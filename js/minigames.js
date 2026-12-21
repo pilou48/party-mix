@@ -46,7 +46,11 @@ window.PartyMiniGames = (() => {
     const { onFinish } = callbacks;
 
     const hostBox = document.getElementById("host-minigame-area");
-    if (!hostBox || !miniGame) return;
+    if (!hostBox || !miniGame) {
+      console.error("startHostMiniGame : zone TV introuvable ou mini-jeu absent");
+      if (typeof onFinish === "function") onFinish({}, "Mini-jeu indisponible");
+      return;
+    }
 
     const scores = {};
     players.forEach((p) => (scores[p.id] = 0));
@@ -75,6 +79,8 @@ window.PartyMiniGames = (() => {
     } else if (miniGame.id === "reflex") {
       mgState.data.goAt = Date.now() + (2000 + Math.floor(Math.random() * 4000));
       mgState.data.winnerId = null;
+    } else if (miniGame.id === "flappy") {
+      mgState.data.scores = {};
     } else if (miniGame.id === "roulette") {
       mgState.data.target = Math.floor(Math.random() * 4);
     } else if (miniGame.id === "memory") {
@@ -100,10 +106,11 @@ window.PartyMiniGames = (() => {
     actionsRef.remove();
 
     const playerResults = {};
+    let finished = false;
 
     const onActionAdded = actionsRef.on("child_added", (snap) => {
       const action = snap.val();
-      if (!action || !action.playerId) return;
+      if (!action || !action.playerId || finished) return;
       const pid = action.playerId;
 
       if (miniGame.id === "bomb") {
@@ -138,12 +145,21 @@ window.PartyMiniGames = (() => {
             scores[pid] = -1;
           }
         }
+      } else if (miniGame.id === "flappy") {
+        // Chaque joueur envoie son meilleur score (nombre de tuyaux franchis)
+        if (action.type === "flappyScore") {
+          const val = Number(action.value) || 0;
+          playerResults[pid] = Math.max(playerResults[pid] ?? 0, val);
+          mgState.data.scores[pid] = playerResults[pid];
+          renderHostUI(`<div class="mg-highlight">🐦 ${getPlayerName(players, pid)} : ${playerResults[pid]} tuyau(x)</div>`);
+        }
       } else {
         playerResults[pid] = action.value ?? 1;
       }
     });
 
     activeInterval = setInterval(() => {
+      if (finished) return;
       const now = Date.now();
       const elapsed = Math.floor((now - mgState.startedAt) / 1000);
       timeLeft = Math.max(0, durationSec - elapsed);
@@ -177,6 +193,20 @@ window.PartyMiniGames = (() => {
       }
 
       if (timeLeft <= 0) {
+        if (miniGame.id === "flappy") {
+          // Barème : le meilleur score gagne +2, les autres 0
+          const entries = Object.entries(playerResults);
+          if (entries.length > 0) {
+            const bestVal = Math.max(...entries.map(([, v]) => v));
+            if (bestVal > 0) {
+              entries.forEach(([pid, val]) => {
+                scores[pid] = val === bestVal ? 2 : 0;
+              });
+            }
+          }
+          finishGame("🐦 Temps écoulé !");
+          return;
+        }
         if (miniGame.id !== "bomb" && miniGame.id !== "quiz" && miniGame.id !== "reflex") {
           const entries = Object.entries(playerResults);
           if (entries.length > 0) {
@@ -192,6 +222,8 @@ window.PartyMiniGames = (() => {
     }, 250);
 
     function finishGame(summaryText) {
+      if (finished) return;
+      finished = true;
       clearTimers();
       actionsRef.off("child_added", onActionAdded);
       roomRef.child("minigame/status").set("finished");
@@ -275,6 +307,11 @@ window.PartyMiniGames = (() => {
       return;
     }
 
+    if (miniGame.id === "flappy") {
+      renderFlappyPlayer(box, sendAction);
+      return;
+    }
+
     let count = 0;
     box.innerHTML = `
       <div class="controller-placeholder">
@@ -290,6 +327,67 @@ window.PartyMiniGames = (() => {
       if (el) el.textContent = count;
       sendAction("score", count);
     };
+  }
+
+  /* ---------- Flappy Climb (côté joueur) : tapoter pour faire monter ---------- */
+  function renderFlappyPlayer(box, sendAction) {
+    let pipes = 0;
+    let altitude = 50;
+    let velocity = 0;
+    let alive = true;
+    const GRAVITY = 0.6;
+    const LIFT = -6;
+
+    box.innerHTML = `
+      <div class="controller-placeholder">
+        <h3>🐦 Flappy Climb</h3>
+        <p>Tapote pour faire monter l'oiseau et franchir un maximum de tuyaux !</p>
+        <div class="mg-counter">Tuyaux : <span id="flappy-count">0</span></div>
+        <div id="flappy-track" style="position:relative;height:180px;background:#1e293b;border-radius:12px;overflow:hidden;margin:12px 0;">
+          <div id="flappy-bird" style="position:absolute;left:30px;width:28px;height:28px;border-radius:50%;background:#facc15;top:50%;"></div>
+        </div>
+        <button id="btn-flappy" class="btn btn-primary btn-lg">🪽 MONTER</button>
+      </div>
+    `;
+
+    const birdEl = document.getElementById("flappy-bird");
+    const countEl = document.getElementById("flappy-count");
+    const btn = document.getElementById("btn-flappy");
+
+    btn.onclick = () => {
+      if (alive) velocity = LIFT;
+    };
+
+    const loop = setInterval(() => {
+      if (!alive) return;
+      velocity += GRAVITY;
+      altitude = Math.max(0, Math.min(152, altitude + velocity));
+      if (birdEl) birdEl.style.top = altitude + "px";
+
+      // Chute ou sortie de l'écran : fin de l'essai, score envoyé
+      if (altitude <= 0 || altitude >= 152) {
+        endFlappy();
+      }
+    }, 50);
+
+    // Un tuyau est franchi toutes les 2 secondes environ
+    const pipeTimer = setInterval(() => {
+      if (!alive) return;
+      pipes += 1;
+      if (countEl) countEl.textContent = pipes;
+    }, 2000);
+
+    function endFlappy() {
+      if (!alive) return;
+      alive = false;
+      clearInterval(loop);
+      clearInterval(pipeTimer);
+      sendAction("flappyScore", pipes);
+      box.innerHTML = `<div class="mg-player-done">🐦 Score envoyé : ${pipes} tuyau(x) ! Regarde la TV.</div>`;
+    }
+
+    // Sécurité : si le mini-jeu se termine côté TV, on envoie le score courant
+    setTimeout(endFlappy, 14000);
   }
 
   function getPlayerName(players, id) {
