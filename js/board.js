@@ -96,6 +96,8 @@ window.PartyBoard = (() => {
     (players || []).forEach((p) => {
       const colorKey = p.colorKey || "red";
       const colorCfg = cfg.colors[colorKey] || cfg.colors.red;
+      const ladderSrc = cfg.assets.ladder(colorKey);
+      const pionSrc = cfg.assets.pion(colorKey);
       const tile = Math.max(0, Math.min(MAX_POS, p.tile ?? 0));
       const pct = (tile / MAX_POS) * 100;
 
@@ -109,14 +111,14 @@ window.PartyBoard = (() => {
         "right:0",
         "bottom:50px",
         "top:0",
-        `background-image:url('${colorCfg.ladder}')`,
+        `background-image:url('${ladderSrc}')`,
         "background-size:contain",
         "background-repeat:no-repeat",
         "background-position:center bottom"
       ].join(";");
 
       const pion = document.createElement("img");
-      pion.src = colorCfg.pion;
+      pion.src = pionSrc;
       pion.alt = p.name || "";
       pion.className = "pion-img";
       pion.style.cssText = [
