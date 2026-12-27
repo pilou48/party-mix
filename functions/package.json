@@ -6,7 +6,7 @@
     "deploy": "firebase deploy --only functions,database"
   },
   "engines": {
-    "node": "20"
+    "node": "22"
   },
   "main": "index.js",
   "dependencies": {
