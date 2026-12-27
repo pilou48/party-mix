@@ -36,6 +36,22 @@ const STROOP_WAVE_COOLDOWN_MS = 4000; // Cooldown après la fin du brouillage (4
 const CALC_SHUFFLE_COOLDOWN_MS = 4000; // Cooldown entre deux mélanges (4 s)
 const CALC_BANNER_MS = 1200;           // Durée du bandeau "Pavé mélangé !"
 
+// --- Constantes Le Funambule (réglages rapides sprites & équilibre) ---
+const FUN_W = 480;
+const FUN_H = 300;
+const FUN_DURATION = 12.0;          // Durée à tenir en secondes
+const FUN_MAX_ANGLE = 30;           // Angle limite avant la chute (±30°)
+const FUN_TAP_DEG = 4;              // Correction par appui flèche gauche/droite
+const FUN_GUST_DEG = 8;             // Poussée d'une rafale de vent
+const FUN_BAR_W = 0.62;             // Largeur de la barre (% largeur canvas)
+const FUN_BAR_MAX_H = 0.16;         // Hauteur max de la barre (% hauteur canvas)
+const FUN_PAWN_MAX_H = 0.28;        // Hauteur max du pion (% hauteur canvas)
+const FUN_PAWN_MAX_W = 0.16;        // Largeur max du pion (% largeur canvas)
+const FUN_PAWN_Y_OFFSET = 0;        // Calage vertical pion (+ descend, - monte)
+const FUN_WIND_MS = 1100;           // Durée animation rafale de vent
+const FUN_WIND_MAX_W = 0.26;        // Largeur max du sprite de vent
+const FUN_GUST_COOLDOWN_MS = 600;   // Anti double-clic saboteur
+
 let loopId = null;
 let memTimer = null;
 let memRevealTimer = null;
@@ -47,7 +63,6 @@ let memSelected = [];
 let calcInput = "";
 let activeRoundId = null;
 let tvRoundId = null;
-let lastGustSeen = 0;
 
 // Horloge serveur Firebase (partagée)
 let serverTimeOffset = 0;
@@ -111,6 +126,20 @@ let calcLastRenderedIndex = null;
 let lastCalcTvGame = null;
 let lastCalcMobGame = null;
 
+// État dédié Le Funambule
+let funLiveRef = null;
+let funCountdownTimer = null;
+let funSabTimeout = null;
+let funLastGustAt = 0;
+let funGustCooldownUntil = 0;
+let funLastGustsLeft = null;
+let funLastLiveStatus = "WAITING";
+let funImages = {};
+let funTvSnap = null;
+let funTvSnapAt = 0;
+let funCurrent = null;
+let funWindFx = null;
+
 function ensureServerTimeOffset() {
   if (offsetListenerStarted) return;
   offsetListenerStarted = true;
@@ -147,6 +176,12 @@ function clearCalcMobTimers() {
   if (calcSpecBadgeTimer) { clearTimeout(calcSpecBadgeTimer); calcSpecBadgeTimer = null; }
 }
 
+function clearFunTimers() {
+  if (funCountdownTimer) { clearInterval(funCountdownTimer); funCountdownTimer = null; }
+  if (funSabTimeout) { clearTimeout(funSabTimeout); funSabTimeout = null; }
+  if (funLiveRef) { off(funLiveRef); funLiveRef = null; }
+}
+
 function stopLoops() {
   if (loopId) { cancelAnimationFrame(loopId); loopId = null; }
   clearMemoryTimers();
@@ -154,6 +189,7 @@ function stopLoops() {
   clearStroopMobTimers();
   clearCalcTvTimers();
   clearCalcMobTimers();
+  clearFunTimers();
   if (flappyCountdownTimer) { clearInterval(flappyCountdownTimer); flappyCountdownTimer = null; }
   if (flappySabTimeout) { clearTimeout(flappySabTimeout); flappySabTimeout = null; }
   if (flappyLiveRef) { off(flappyLiveRef); flappyLiveRef = null; }
@@ -163,6 +199,9 @@ function stopLoops() {
   if (reflexAutoGoTimer) { clearTimeout(reflexAutoGoTimer); reflexAutoGoTimer = null; }
   flappyTvSnap = null;
   flappyCurrent = null;
+  funTvSnap = null;
+  funCurrent = null;
+  funWindFx = null;
   reflexFakeUntil = 0;
 }
 
@@ -1011,6 +1050,312 @@ function ensureCalcCooldownLoop() {
   }, 150);
 }
 
+// --- Helpers #9 Le Funambule (assets recadrés + miroir TV + vent animé) ---
+function getFunAssets(pawnColor) {
+  if (!funImages.bar) {
+    const img = new Image();
+    img.src = "assets/minigames/funambule-bar.png";
+    funImages.bar = { img, crop: null, checked: false };
+  }
+  if (!funImages.wind) {
+    const img = new Image();
+    img.src = "assets/minigames/funambule-wind.png";
+    funImages.wind = { img, crop: null, checked: false };
+  }
+  const key = "pawn_" + pawnColor;
+  if (!funImages[key]) {
+    const img = new Image();
+    img.src = "./Party%20game%20assets/Pion-" + pawnColor + ".png";
+    funImages[key] = { img, crop: null, checked: false };
+  }
+
+  const bar = funImages.bar;
+  const wind = funImages.wind;
+  const pawn = funImages[key];
+  ensureTrimmedCrop(bar);
+  ensureTrimmedCrop(wind);
+  ensureTrimmedCrop(pawn);
+  return { bar, wind, pawn };
+}
+
+function triggerFunGustFx(boxId, bannerId, gust, audio, applyToPhysics) {
+  if (!gust || !gust.at) return;
+  if (gust.at <= funLastGustAt) return;
+  ensureServerTimeOffset();
+  const nowServer = Date.now() + serverTimeOffset;
+  if (Math.abs(nowServer - gust.at) > 4000) return;
+  funLastGustAt = gust.at;
+
+  const dir = Number(gust.dir) >= 0 ? 1 : -1;
+  const byName = gust.by || "un pote";
+  funWindFx = { dir, startAt: performance.now(), by: byName };
+
+  if (applyToPhysics && funCurrent && funCurrent.status === "PLAYING" && !funCurrent.ended) {
+    funCurrent.gustPending += dir * FUN_GUST_DEG;
+    funCurrent.needsSync = true;
+  }
+
+  if (audio && audio.playSfx) audio.playSfx("flash");
+
+  const box = document.getElementById(boxId);
+  const banner = document.getElementById(bannerId);
+  if (!box || !banner) return;
+
+  banner.textContent = "💨 RAFALE " + (dir > 0 ? "DROITE" : "GAUCHE") + " DE " + byName + " !";
+  banner.classList.remove("hidden");
+  box.classList.add("fun-sabotage-active");
+
+  if (funSabTimeout) clearTimeout(funSabTimeout);
+  funSabTimeout = setTimeout(() => {
+    box.classList.remove("fun-sabotage-active");
+    banner.classList.add("hidden");
+  }, FUN_WIND_MS);
+}
+
+function updateFunSabButtons() {
+  const statusEl = document.getElementById("mob-fun-sab-status");
+  const gustsEl = document.getElementById("mob-fun-gusts");
+  const btns = document.querySelectorAll(".gust-btn");
+  const left = funLastGustsLeft != null ? funLastGustsLeft : 4;
+
+  if (gustsEl) gustsEl.textContent = String(left);
+
+  let msg = "En attente du départ…";
+  if (funLastLiveStatus === "COUNTDOWN") {
+    msg = "Départ imminent…";
+  } else if (funLastLiveStatus === "WIN") {
+    msg = "🎉 Équilibre réussi !";
+  } else if (funLastLiveStatus === "FALL") {
+    msg = "💥 Chute dans le vide !";
+  } else if (funLastLiveStatus === "PLAYING") {
+    msg = left > 0 ? "Envoie des rafales pour le faire tomber !" : "Plus de rafales disponibles !";
+  }
+  if (statusEl) statusEl.textContent = msg;
+
+  const canGust = funLastLiveStatus === "PLAYING" && left > 0 && Date.now() >= funGustCooldownUntil;
+  btns.forEach((b) => { b.disabled = !canGust; });
+}
+
+function drawFunambuleFrame(ctx, view, pawnColor, timeNow) {
+  const W = FUN_W;
+  const H = FUN_H;
+  const { bar, wind, pawn } = getFunAssets(pawnColor);
+  const angle = Math.max(-36, Math.min(36, Number(view.angle || 0)));
+  const absAngle = Math.abs(angle);
+  const rad = angle * Math.PI / 180;
+  const cx = W * 0.5;
+  const cy = H * 0.62;
+
+  ctx.clearRect(0, 0, W, H);
+
+  // Léger voile sombre pour faire ressortir la barre, le pion et la jauge sur bg-funambule-tv.webp
+  const veil = ctx.createLinearGradient(0, 0, 0, H);
+  veil.addColorStop(0, "rgba(10, 16, 36, 0.42)");
+  veil.addColorStop(1, "rgba(12, 20, 42, 0.68)");
+  ctx.fillStyle = veil;
+  ctx.fillRect(0, 0, W, H);
+
+  // Fil tendu horizontal
+  ctx.save();
+  ctx.strokeStyle = "rgba(255, 255, 255, 0.55)";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(0, cy + 2);
+  ctx.lineTo(W, cy + 2);
+  ctx.stroke();
+
+  // Repères rouges pointillés aux angles limites (±30°)
+  const guideLen = FUN_BAR_W * W * 0.54;
+  ctx.strokeStyle = absAngle >= 22 ? "rgba(255, 77, 109, 0.85)" : "rgba(255, 77, 109, 0.35)";
+  ctx.lineWidth = 2;
+  ctx.setLineDash([7, 6]);
+  for (const sign of [-1, 1]) {
+    const gr = sign * FUN_MAX_ANGLE * Math.PI / 180;
+    ctx.beginPath();
+    ctx.moveTo(cx - Math.cos(gr) * guideLen, cy - Math.sin(gr) * guideLen);
+    ctx.lineTo(cx + Math.cos(gr) * guideLen, cy + Math.sin(gr) * guideLen);
+    ctx.stroke();
+  }
+  ctx.setLineDash([]);
+  ctx.restore();
+
+  // Dimensions barre (recadrée, proportions conservées)
+  const hasBar = bar.crop && bar.img.complete && bar.img.naturalWidth > 0;
+  let barW = FUN_BAR_W * W;
+  let barH = 18;
+  if (hasBar) {
+    barH = barW * (bar.crop.sh / bar.crop.sw);
+    const maxBarH = FUN_BAR_MAX_H * H;
+    if (barH > maxBarH) {
+      barH = maxBarH;
+      barW = barH * (bar.crop.sw / bar.crop.sh);
+    }
+  }
+
+  // Dimensions pion (recadré, proportions conservées)
+  const hasPawn = pawn.crop && pawn.img.complete && pawn.img.naturalWidth > 0;
+  const maxPawnH = FUN_PAWN_MAX_H * H;
+  const maxPawnW = FUN_PAWN_MAX_W * W;
+  let pawnH = maxPawnH;
+  let pawnW = 44;
+  if (hasPawn) {
+    const ratio = pawn.crop.sw / pawn.crop.sh;
+    pawnW = pawnH * ratio;
+    if (pawnW > maxPawnW) {
+      pawnW = maxPawnW;
+      pawnH = pawnW / ratio;
+    }
+  }
+
+  // Balancier + pion en rotation autour du point d'équilibre
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(rad);
+
+  if (hasBar) {
+    ctx.drawImage(
+      bar.img,
+      bar.crop.sx, bar.crop.sy, bar.crop.sw, bar.crop.sh,
+      -barW / 2, -barH / 2, barW, barH
+    );
+  } else {
+    ctx.fillStyle = "#facc15";
+    ctx.strokeStyle = "#78350f";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.roundRect(-barW / 2, -barH / 2, barW, barH, 8);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  // Pion perché sur la barre
+  const pawnTop = -barH * 0.28 - pawnH + FUN_PAWN_Y_OFFSET;
+  if (hasPawn) {
+    ctx.drawImage(
+      pawn.img,
+      pawn.crop.sx, pawn.crop.sy, pawn.crop.sw, pawn.crop.sh,
+      -pawnW / 2, pawnTop, pawnW, pawnH
+    );
+  } else {
+    ctx.fillStyle = "#ff9f1c";
+    ctx.strokeStyle = "#111";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(0, pawnTop + pawnH * 0.5, 18, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  // Point pivot central
+  ctx.fillStyle = "#38bdf8";
+  ctx.strokeStyle = "#082f49";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(0, 0, 6, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+
+  // Animation de rafale de vent (funambule-wind.png)
+  if (funWindFx) {
+    const elapsed = timeNow - funWindFx.startAt;
+    if (elapsed >= FUN_WIND_MS) {
+      funWindFx = null;
+    } else {
+      const p = Math.max(0, Math.min(1, elapsed / FUN_WIND_MS));
+      const alpha = Math.sin(p * Math.PI);
+      const dir = funWindFx.dir;
+      const startX = dir > 0 ? -0.18 * W : 1.18 * W;
+      const endX = dir > 0 ? 1.18 * W : -0.18 * W;
+      const wx = startX + (endX - startX) * p;
+      const wy = H * 0.44 + Math.sin(p * Math.PI * 3) * 10;
+      const hasWind = wind.crop && wind.img.complete && wind.img.naturalWidth > 0;
+
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, alpha * 1.05);
+      if (hasWind) {
+        const wDrawW = FUN_WIND_MAX_W * W;
+        const wDrawH = wDrawW * (wind.crop.sh / wind.crop.sw);
+        for (let k = 0; k < 2; k++) {
+          const offsetX = -dir * k * 56;
+          const offsetY = k === 0 ? -10 : 22;
+          const scale = k === 0 ? 1 : 0.72;
+          ctx.save();
+          ctx.translate(wx + offsetX, wy + offsetY);
+          ctx.scale(dir * scale, scale);
+          ctx.drawImage(
+            wind.img,
+            wind.crop.sx, wind.crop.sy, wind.crop.sw, wind.crop.sh,
+            -wDrawW / 2, -wDrawH / 2, wDrawW, wDrawH
+          );
+          ctx.restore();
+        }
+      } else {
+        ctx.strokeStyle = "#7dd3fc";
+        ctx.lineWidth = 4;
+        ctx.lineCap = "round";
+        for (let k = -1; k <= 1; k++) {
+          ctx.beginPath();
+          ctx.moveTo(wx - dir * 45, wy + k * 20);
+          ctx.lineTo(wx + dir * 25, wy + k * 20);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+  }
+
+  // Jauge horizontale d'équilibre en bas (-30° à +30°)
+  const gaugeW = W * 0.66;
+  const gaugeH = 12;
+  const gx = (W - gaugeW) / 2;
+  const gy = H - 38;
+
+  ctx.save();
+  ctx.fillStyle = "rgba(15, 23, 42, 0.78)";
+  ctx.beginPath();
+  ctx.roundRect(gx - 3, gy - 3, gaugeW + 6, gaugeH + 6, 999);
+  ctx.fill();
+
+  const gGrad = ctx.createLinearGradient(gx, 0, gx + gaugeW, 0);
+  gGrad.addColorStop(0.0, "#ff4d6d");
+  gGrad.addColorStop(0.22, "#fb923c");
+  gGrad.addColorStop(0.5, "#22c55e");
+  gGrad.addColorStop(0.78, "#fb923c");
+  gGrad.addColorStop(1.0, "#ff4d6d");
+  ctx.fillStyle = gGrad;
+  ctx.beginPath();
+  ctx.roundRect(gx, gy, gaugeW, gaugeH, 999);
+  ctx.fill();
+
+  // Trait central 0°
+  ctx.fillStyle = "rgba(255, 255, 255, 0.85)";
+  ctx.fillRect(cx - 1.5, gy - 3, 3, gaugeH + 6);
+
+  // Curseur d'angle actuel
+  const norm = Math.max(-1, Math.min(1, angle / FUN_MAX_ANGLE));
+  const markerX = cx + norm * (gaugeW / 2);
+  ctx.fillStyle = absAngle >= 22 ? "#ff4d6d" : (absAngle >= 14 ? "#facc15" : "#fff");
+  ctx.strokeStyle = "#0f172a";
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  ctx.arc(markerX, gy + gaugeH / 2, 9, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+
+  // Étiquettes -30° / angle / +30°
+  ctx.font = "700 12px system-ui, sans-serif";
+  ctx.fillStyle = "rgba(255, 255, 255, 0.78)";
+  ctx.textAlign = "left";
+  ctx.fillText("-" + FUN_MAX_ANGLE + "°", gx, gy + gaugeH + 16);
+  ctx.textAlign = "right";
+  ctx.fillText("+" + FUN_MAX_ANGLE + "°", gx + gaugeW, gy + gaugeH + 16);
+  ctx.textAlign = "center";
+  ctx.fillStyle = absAngle >= 22 ? "#fda4af" : (absAngle >= 14 ? "#fde047" : "#86efac");
+  ctx.fillText((angle >= 0 ? "+" : "") + angle.toFixed(1) + "°", cx, gy + gaugeH + 16);
+  ctx.restore();
+}
+
 // ==========================================
 // RENDU TV (HÔTE)
 // ==========================================
@@ -1037,6 +1382,9 @@ export function renderTv(container, state, { callFn, audio }) {
     calcLastShuffleAt = 0;
     calcClearedShuffleAt = 0;
     lastCalcTvGame = null;
+    funLastGustAt = 0;
+    funWindFx = null;
+    funTvSnap = null;
   }
 
   // #3 FLAPPY CLIMB — Miroir en direct 60 fps depuis /live/{roundId}
@@ -1389,16 +1737,104 @@ export function renderTv(container, state, { callFn, audio }) {
     return;
   }
 
-  // #9 LE FUNAMBULE
+  // #9 LE FUNAMBULE — Miroir en direct 60 fps depuis /live/{roundId}
   if (cr.gameId === 9) {
+    if (document.getElementById("tv-fun-canvas")) {
+      const gustsEl = document.getElementById("tv-fun-gusts");
+      if (gustsEl) gustsEl.textContent = "💨 " + (g.gustsLeft != null ? g.gustsLeft : 4);
+      triggerFunGustFx("tv-fun-box", "tv-fun-sab", g.lastGust, audio, false);
+      return;
+    }
+
+    const activeName = active && active.pseudo ? active.pseudo : "Joueur";
+    const pawnColor = active && active.color ? active.color : "red";
+    const gustsLeft = g.gustsLeft != null ? g.gustsLeft : 4;
+
     container.innerHTML =
       '<div class="arena-tv" style="background-image:url(\'assets/minigames/bg-funambule-tv.webp\');">' +
-        '<div class="arena-panel">' +
-          '<div style="color:var(--accent-2);font-weight:700;">#9 · LE FUNAMBULE</div>' +
-          '<h1 style="font-family:var(--font-title);margin:10px 0;">' + (active ? active.pseudo : "") + ' tient l\'équilibre (12 s) !</h1>' +
-          '<p style="font-size:1.15rem;">Rafales restantes aux saboteurs : <strong>' + (g.gustsLeft != null ? g.gustsLeft : 4) + '</strong></p>' +
+        '<div class="arena-panel" style="padding:14px 20px;width:min(760px,95vw);">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:12px;flex-wrap:wrap;">' +
+            '<div style="text-align:left;">' +
+              '<div style="color:var(--accent-2);font-weight:700;font-size:0.9rem;">#9 · LE FUNAMBULE</div>' +
+              '<div style="font-family:var(--font-title);font-size:1.3rem;">' + activeName + ' — Tiens ' + FUN_DURATION.toFixed(0) + ' s !</div>' +
+            '</div>' +
+            '<div style="display:flex;align-items:center;gap:8px;">' +
+              '<div id="tv-fun-gusts" class="timer-pill" style="margin:0;font-size:1.15rem;padding:6px 12px;">💨 ' + gustsLeft + '</div>' +
+              '<div id="tv-fun-time" class="timer-pill" style="margin:0;font-size:1.6rem;padding:6px 14px;">' + FUN_DURATION.toFixed(1) + ' s</div>' +
+            '</div>' +
+          '</div>' +
+          '<div id="tv-fun-box" class="fun-stage-box fun-stage-box-tv">' +
+            '<canvas id="tv-fun-canvas" class="fun-canvas-tv" width="' + FUN_W + '" height="' + FUN_H + '"></canvas>' +
+            '<div id="tv-fun-sab" class="fun-sab-banner hidden"></div>' +
+            '<div id="tv-fun-overlay" class="fun-overlay">' +
+              '<div style="font-family:var(--font-title);font-size:1.4rem;color:var(--accent);">⏳ En attente de ' + activeName + '</div>' +
+              '<p style="color:var(--text-muted);font-size:0.95rem;">Le joueur doit appuyer sur « PRÊT ! » sur son téléphone.</p>' +
+            '</div>' +
+          '</div>' +
         '</div>' +
       '</div>';
+
+    const canvas = document.getElementById("tv-fun-canvas");
+    const ctx = canvas.getContext("2d");
+    const overlay = document.getElementById("tv-fun-overlay");
+    const timeEl = document.getElementById("tv-fun-time");
+
+    funTvSnap = { status: "WAITING", countdown: 0, angle: 0, timeLeft: FUN_DURATION };
+    funTvSnapAt = performance.now();
+
+    funLiveRef = ref(db, ROOMS_ROOT + "/" + state.roomId + "/live/" + cr.roundId);
+    onValue(funLiveRef, (snap) => {
+      if (!snap.exists()) return;
+      funTvSnap = snap.val();
+      funTvSnapAt = performance.now();
+
+      if (timeEl && funTvSnap.timeLeft != null) {
+        timeEl.textContent = Math.max(0, Number(funTvSnap.timeLeft)).toFixed(1) + " s";
+      }
+
+      if (overlay) {
+        if (funTvSnap.status === "WAITING") {
+          overlay.classList.remove("hidden");
+          overlay.innerHTML =
+            '<div style="font-family:var(--font-title);font-size:1.4rem;color:var(--accent);">⏳ En attente de ' + activeName + '</div>' +
+            '<p style="color:var(--text-muted);font-size:0.95rem;">Le joueur doit appuyer sur « PRÊT ! » sur son téléphone.</p>';
+        } else if (funTvSnap.status === "COUNTDOWN") {
+          overlay.classList.remove("hidden");
+          const c = funTvSnap.countdown > 0 ? String(funTvSnap.countdown) : "GO !";
+          overlay.innerHTML = '<div class="fun-countdown">' + c + '</div>';
+        } else if (funTvSnap.status === "WIN") {
+          overlay.classList.remove("hidden");
+          overlay.innerHTML = '<div class="fun-countdown" style="color:var(--success);font-size:2.6rem;">🎉 RÉUSSI !</div>';
+        } else if (funTvSnap.status === "FALL") {
+          overlay.classList.remove("hidden");
+          overlay.innerHTML = '<div class="fun-countdown" style="color:var(--danger);font-size:2.6rem;">💥 CHUTE !</div>';
+        } else {
+          overlay.classList.add("hidden");
+        }
+      }
+    });
+
+    const tickTv = (now) => {
+      if (!document.getElementById("tv-fun-canvas")) return;
+      const snap = funTvSnap || { status: "WAITING", angle: 0, timeLeft: FUN_DURATION };
+      let viewAngle = Number(snap.angle || 0);
+      let viewTime = snap.timeLeft != null ? Number(snap.timeLeft) : FUN_DURATION;
+
+      if (snap.status === "WAITING" || snap.status === "COUNTDOWN") {
+        viewAngle = Math.sin(now * 0.002) * 2.5;
+      } else if (snap.status === "PLAYING") {
+        const dt = Math.min(0.10, Math.max(0, (now - funTvSnapAt) / 1000));
+        const drift = (viewAngle >= 0 ? 1 : -1) * (6 + Math.abs(viewAngle) * 0.45) * dt;
+        viewAngle = Math.max(-34, Math.min(34, viewAngle + drift));
+        viewTime = Math.max(0, viewTime - dt);
+        if (timeEl) timeEl.textContent = viewTime.toFixed(1) + " s";
+      }
+
+      drawFunambuleFrame(ctx, { angle: viewAngle, timeLeft: viewTime }, pawnColor, now);
+      loopId = requestAnimationFrame(tickTv);
+    };
+    loopId = requestAnimationFrame(tickTv);
+    triggerFunGustFx("tv-fun-box", "tv-fun-sab", g.lastGust, audio, false);
   }
 }
 
@@ -1419,7 +1855,6 @@ export function renderMobile(container, state, { callFn, audio }) {
     memSubmitPending = false;
     memRevealSoundPlayed = false;
     calcInput = "";
-    lastGustSeen = 0;
     flappyLastSabAt = 0;
     flappySabCooldownUntil = 0;
     reflexLastFakeAt = 0;
@@ -1448,6 +1883,12 @@ export function renderMobile(container, state, { callFn, audio }) {
     calcLastRenderedSeed = null;
     calcLastRenderedIndex = null;
     lastCalcMobGame = null;
+    funLastGustAt = 0;
+    funGustCooldownUntil = 0;
+    funLastGustsLeft = null;
+    funLastLiveStatus = "WAITING";
+    funWindFx = null;
+    funCurrent = null;
   }
 
   // --- #3 FLAPPY CLIMB ---
@@ -2159,78 +2600,242 @@ export function renderMobile(container, state, { callFn, audio }) {
   // --- #9 LE FUNAMBULE ---
   if (cr.gameId === 9) {
     if (!isActive) {
-      const gustsLeft = g.gustsLeft != null ? g.gustsLeft : 4;
+      funLastGustsLeft = g.gustsLeft != null ? g.gustsLeft : 4;
+      if (document.getElementById("mob-fun-sab")) {
+        updateFunSabButtons();
+        return;
+      }
+
       container.innerHTML =
-        '<div class="mobile-shell card" style="text-align:center;">' +
-          '<h2 style="font-family:var(--font-title);color:var(--accent);">💨 Envoie des rafales ! (' + gustsLeft + ' restantes)</h2>' +
-          '<div style="display:flex;gap:12px;justify-content:center;margin-top:16px;">' +
-            '<button class="btn btn-cyan gust-btn" data-dir="-1" ' + (gustsLeft <= 0 ? "disabled" : "") + '>⬅️ Vent Gauche</button>' +
-            '<button class="btn btn-cyan gust-btn" data-dir="1" ' + (gustsLeft <= 0 ? "disabled" : "") + '>Vent Droite ➡️</button>' +
+        '<div id="mob-fun-sab" class="mobile-shell card" style="text-align:center;">' +
+          '<h2 style="font-family:var(--font-title);color:var(--accent);">💨 Rafales de vent</h2>' +
+          '<p style="color:var(--text-muted);margin:6px 0 4px;">Rafales restantes : <strong id="mob-fun-gusts">' + funLastGustsLeft + '</strong></p>' +
+          '<p id="mob-fun-sab-status" style="color:var(--text-muted);font-size:0.9rem;margin:0;">En attente du départ…</p>' +
+          '<div class="fun-gust-row">' +
+            '<button class="btn btn-cyan gust-btn fun-gust-btn" data-dir="-1" type="button" disabled>' +
+              '<img class="fun-gust-icon fun-gust-icon-left" src="assets/minigames/funambule-wind.png" alt="Vent gauche" onerror="this.style.display=\'none\'" />' +
+              '<span>Vent Gauche</span>' +
+            '</button>' +
+            '<button class="btn btn-cyan gust-btn fun-gust-btn" data-dir="1" type="button" disabled>' +
+              '<img class="fun-gust-icon" src="assets/minigames/funambule-wind.png" alt="Vent droite" onerror="this.style.display=\'none\'" />' +
+              '<span>Vent Droite</span>' +
+            '</button>' +
           '</div>' +
         '</div>';
-      container.querySelectorAll(".gust-btn").forEach(b => b.addEventListener("click", () => {
-        audio.playSfx("flash");
-        callFn("submitAction", { roomId: state.roomId, type: "GUST", payload: { dir: Number(b.dataset.dir) } });
-      }));
+
+      funLiveRef = ref(db, ROOMS_ROOT + "/" + state.roomId + "/live/" + cr.roundId);
+      onValue(funLiveRef, (snap) => {
+        const s = snap.exists() ? snap.val() : null;
+        funLastLiveStatus = s && s.status ? s.status : "WAITING";
+        updateFunSabButtons();
+      });
+
+      container.querySelectorAll(".gust-btn").forEach((b) => {
+        b.addEventListener("click", () => {
+          if (funLastLiveStatus !== "PLAYING") return;
+          if (funLastGustsLeft != null && funLastGustsLeft <= 0) return;
+          if (Date.now() < funGustCooldownUntil) return;
+
+          funGustCooldownUntil = Date.now() + FUN_GUST_COOLDOWN_MS;
+          updateFunSabButtons();
+          if (audio && audio.playSfx) audio.playSfx("flash");
+          callFn("submitAction", { roomId: state.roomId, type: "GUST", payload: { dir: Number(b.dataset.dir) } }).catch(() => {});
+          setTimeout(() => {
+            if (document.getElementById("mob-fun-sab")) updateFunSabButtons();
+          }, FUN_GUST_COOLDOWN_MS + 20);
+        });
+      });
+
+      updateFunSabButtons();
       return;
     }
 
-    if (g.lastGust && g.lastGust.at > lastGustSeen) {
-      lastGustSeen = g.lastGust.at;
-      window.__funambuleGust = (window.__funambuleGust || 0) + (g.lastGust.dir * 8);
+    // Joueur actif : ne pas recréer le canvas lors des updates RTDB (ex. rafale)
+    if (document.getElementById("fun-canvas")) {
+      triggerFunGustFx("mob-fun-box", "mob-fun-sab", g.lastGust, audio, true);
+      return;
     }
-    if (document.getElementById("funambule-bar")) return;
+
+    const pawnColor = activePlayer && activePlayer.color ? activePlayer.color : "red";
 
     container.innerHTML =
-      '<div class="mobile-shell card" style="text-align:center;">' +
-        '<div id="fun-time" class="timer-pill">12.0 s</div>' +
-        '<div style="height:140px;display:flex;align-items:center;justify-content:center;">' +
-          '<div id="funambule-bar" style="width:180px;height:14px;background:var(--accent);border-radius:8px;transition:transform 0.05s;"></div>' +
+      '<div class="mobile-shell" style="align-items:center;padding-top:8px;">' +
+        '<div style="width:min(100%,360px);display:flex;justify-content:space-between;align-items:center;">' +
+          '<strong style="font-family:var(--font-title);">Le Funambule</strong>' +
+          '<strong id="fun-time" style="color:var(--accent);font-family:var(--font-title);font-size:1.25rem;">' + FUN_DURATION.toFixed(1) + ' s</strong>' +
         '</div>' +
-        '<div style="display:flex;gap:16px;justify-content:center;">' +
-          '<button id="fun-left" class="btn btn-cyan" style="flex:1;padding:24px;">⬅️ -4°</button>' +
-          '<button id="fun-right" class="btn btn-cyan" style="flex:1;padding:24px;">+4° ➡️</button>' +
+        '<div id="mob-fun-box" class="fun-stage-box fun-stage-box-mob">' +
+          '<canvas id="fun-canvas" class="fun-canvas-mob" width="' + FUN_W + '" height="' + FUN_H + '"></canvas>' +
+          '<div id="mob-fun-sab" class="fun-sab-banner hidden"></div>' +
+          '<div id="mob-fun-overlay" class="fun-overlay">' +
+            '<h2 style="font-family:var(--font-title);color:var(--accent);font-size:1.45rem;">Prêt à marcher sur le fil ?</h2>' +
+            '<p style="font-size:0.92rem;color:var(--text);">Tiens <strong>' + FUN_DURATION.toFixed(0) + ' s</strong> sans dépasser ±' + FUN_MAX_ANGLE + '°.</p>' +
+            '<button id="btn-fun-ready" class="btn btn-success" style="font-size:1.2rem;padding:14px 30px;" type="button">🚀 PRÊT !</button>' +
+          '</div>' +
+        '</div>' +
+        '<div id="fun-controls" class="fun-controls hidden">' +
+          '<button id="fun-left" class="fun-arrow-btn" type="button" aria-label="Pencher à gauche">' +
+            '<img src="assets/minigames/btn-arrow-left.png" alt="Gauche" onerror="this.style.display=\'none\';this.nextElementSibling.classList.remove(\'hidden\');" />' +
+            '<span class="fun-arrow-fallback hidden">⬅️</span>' +
+            '<span class="fun-arrow-label">-' + FUN_TAP_DEG + '°</span>' +
+          '</button>' +
+          '<button id="fun-right" class="fun-arrow-btn" type="button" aria-label="Pencher à droite">' +
+            '<img class="fun-arrow-flip" src="assets/minigames/btn-arrow-left.png" alt="Droite" onerror="this.style.display=\'none\';this.nextElementSibling.classList.remove(\'hidden\');" />' +
+            '<span class="fun-arrow-fallback hidden">➡️</span>' +
+            '<span class="fun-arrow-label">+' + FUN_TAP_DEG + '°</span>' +
+          '</button>' +
         '</div>' +
       '</div>';
 
-    let angle = Math.random() < 0.5 ? -3 : 3;
-    let timeLeft = 12.0;
-    let ended = false;
-    let lastT = performance.now();
-    window.__funambuleGust = 0;
+    const canvas = document.getElementById("fun-canvas");
+    const ctx = canvas.getContext("2d");
+    const overlay = document.getElementById("mob-fun-overlay");
+    const readyBtn = document.getElementById("btn-fun-ready");
+    const controlsEl = document.getElementById("fun-controls");
+    const timeEl = document.getElementById("fun-time");
+    const liveRef = ref(db, ROOMS_ROOT + "/" + state.roomId + "/live/" + cr.roundId);
 
-    document.getElementById("fun-left").addEventListener("pointerdown", () => { angle -= 4; });
-    document.getElementById("fun-right").addEventListener("pointerdown", () => { angle += 4; });
+    funCurrent = {
+      status: "WAITING",
+      countdown: 0,
+      angle: 0,
+      timeLeft: FUN_DURATION,
+      gustPending: 0,
+      lastSyncAt: 0,
+      needsSync: false,
+      lastTime: performance.now(),
+      ended: false
+    };
+
+    const pushLive = (force) => {
+      if (!funCurrent) return;
+      const now = performance.now();
+      if (!force && now - funCurrent.lastSyncAt < 65) return;
+      funCurrent.lastSyncAt = now;
+      funCurrent.needsSync = false;
+      set(liveRef, {
+        status: funCurrent.status,
+        countdown: funCurrent.countdown,
+        angle: Number(funCurrent.angle.toFixed(2)),
+        timeLeft: Number(Math.max(0, funCurrent.timeLeft).toFixed(2)),
+        ts: Date.now()
+      }).catch(() => {});
+    };
+
+    pushLive(true);
+
+    const steer = (deltaDeg, e) => {
+      if (e) e.preventDefault();
+      if (!funCurrent || funCurrent.status !== "PLAYING" || funCurrent.ended) return;
+      funCurrent.angle += deltaDeg;
+      funCurrent.needsSync = true;
+      if (audio && audio.playSfx) audio.playSfx("click");
+    };
+
+    document.getElementById("fun-left").addEventListener("pointerdown", (e) => steer(-FUN_TAP_DEG, e));
+    document.getElementById("fun-right").addEventListener("pointerdown", (e) => steer(FUN_TAP_DEG, e));
+
+    const finishGame = (success) => {
+      if (!funCurrent || funCurrent.ended) return;
+      funCurrent.ended = true;
+      funCurrent.status = success ? "WIN" : "FALL";
+      controlsEl.classList.add("hidden");
+      overlay.classList.remove("hidden");
+      overlay.innerHTML = success
+        ? '<div class="fun-countdown" style="color:var(--success);font-size:2.2rem;">🎉 RÉUSSI !</div><p>Équilibre parfait !</p>'
+        : '<div class="fun-countdown" style="color:var(--danger);font-size:2.2rem;">💥 CHUTE !</div><p>Au-delà de ±' + FUN_MAX_ANGLE + '°</p>';
+      if (audio && audio.playSfx) audio.playSfx(success ? "win" : "fail");
+      pushLive(true);
+      callFn("submitAction", { roomId: state.roomId, type: "FINISH", payload: { success } });
+    };
+
+    readyBtn.addEventListener("click", () => {
+      if (!funCurrent || funCurrent.status !== "WAITING") return;
+      if (audio && audio.unlock) audio.unlock();
+      if (audio && audio.playSfx) audio.playSfx("tick");
+      funCurrent.status = "COUNTDOWN";
+      funCurrent.countdown = 3;
+      overlay.innerHTML = '<div class="fun-countdown">3</div>';
+      pushLive(true);
+
+      let c = 3;
+      funCountdownTimer = setInterval(() => {
+        if (!document.getElementById("fun-canvas") || !funCurrent) {
+          clearInterval(funCountdownTimer);
+          funCountdownTimer = null;
+          return;
+        }
+        c -= 1;
+        if (c > 0) {
+          funCurrent.countdown = c;
+          if (audio && audio.playSfx) audio.playSfx("tick");
+          overlay.innerHTML = '<div class="fun-countdown">' + c + '</div>';
+          pushLive(true);
+        } else if (c === 0) {
+          funCurrent.countdown = 0;
+          if (audio && audio.playSfx) audio.playSfx("buzz");
+          overlay.innerHTML = '<div class="fun-countdown" style="color:var(--success);">GO !</div>';
+          pushLive(true);
+          setTimeout(() => {
+            if (!funCurrent || funCurrent.ended) return;
+            overlay.classList.add("hidden");
+            controlsEl.classList.remove("hidden");
+            funCurrent.status = "PLAYING";
+            funCurrent.angle = Math.random() < 0.5 ? -3 : 3;
+            funCurrent.timeLeft = FUN_DURATION;
+            funCurrent.gustPending = 0;
+            funCurrent.lastTime = performance.now();
+            pushLive(true);
+          }, 300);
+          clearInterval(funCountdownTimer);
+          funCountdownTimer = null;
+        }
+      }, 850);
+    });
 
     const step = (now) => {
-      if (ended || !document.getElementById("funambule-bar")) return;
-      const dt = Math.min(0.05, (now - lastT) / 1000);
-      lastT = now;
-      timeLeft -= dt;
+      if (!document.getElementById("fun-canvas") || !funCurrent) return;
+      const dt = Math.min(0.05, Math.max(0, (now - funCurrent.lastTime) / 1000));
+      funCurrent.lastTime = now;
 
-      const drift = (angle >= 0 ? 1 : -1) * (6 + Math.abs(angle) * 0.45) * dt;
-      angle += drift;
-      if (window.__funambuleGust) {
-        const chunk = window.__funambuleGust * dt * 2;
-        angle += chunk;
-        window.__funambuleGust -= chunk;
-      }
-
-      document.getElementById("funambule-bar").style.transform = "rotate(" + angle + "deg)";
-      document.getElementById("fun-time").textContent = Math.max(0, timeLeft).toFixed(1) + " s";
-
-      if (Math.abs(angle) > 30) {
-        ended = true;
-        audio.playSfx("fail");
-        callFn("submitAction", { roomId: state.roomId, type: "FINISH", payload: { success: false } });
+      if (funCurrent.status === "WAITING" || funCurrent.status === "COUNTDOWN") {
+        funCurrent.angle = Math.sin(now * 0.002) * 2.5;
+        drawFunambuleFrame(ctx, funCurrent, pawnColor, now);
+        loopId = requestAnimationFrame(step);
         return;
       }
-      if (timeLeft <= 0) {
-        ended = true;
-        audio.playSfx("win");
-        callFn("submitAction", { roomId: state.roomId, type: "FINISH", payload: { success: true } });
-        return;
+
+      if (funCurrent.status === "PLAYING" && !funCurrent.ended) {
+        funCurrent.timeLeft -= dt;
+
+        const drift = (funCurrent.angle >= 0 ? 1 : -1) * (6 + Math.abs(funCurrent.angle) * 0.45) * dt;
+        funCurrent.angle += drift;
+
+        if (funCurrent.gustPending) {
+          const chunk = funCurrent.gustPending * Math.min(1, dt * 6);
+          funCurrent.angle += chunk;
+          funCurrent.gustPending -= chunk;
+          if (Math.abs(funCurrent.gustPending) < 0.05) funCurrent.gustPending = 0;
+        }
+
+        if (timeEl) timeEl.textContent = Math.max(0, funCurrent.timeLeft).toFixed(1) + " s";
+
+        if (Math.abs(funCurrent.angle) > FUN_MAX_ANGLE) {
+          drawFunambuleFrame(ctx, funCurrent, pawnColor, now);
+          finishGame(false);
+          return;
+        }
+        if (funCurrent.timeLeft <= 0) {
+          funCurrent.timeLeft = 0;
+          drawFunambuleFrame(ctx, funCurrent, pawnColor, now);
+          finishGame(true);
+          return;
+        }
+
+        drawFunambuleFrame(ctx, funCurrent, pawnColor, now);
+        pushLive(funCurrent.needsSync);
       }
+
       loopId = requestAnimationFrame(step);
     };
     loopId = requestAnimationFrame(step);
