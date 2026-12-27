@@ -32,6 +32,10 @@ const MEM_REVEAL_MS = 6000;         // Durée par défaut de la révélation
 const STROOP_WAVE_DURATION_MS = 2000; // Durée du brouillage (2 s)
 const STROOP_WAVE_COOLDOWN_MS = 4000; // Cooldown après la fin du brouillage (4 s)
 
+// --- Constantes Calcul Express ---
+const CALC_SHUFFLE_COOLDOWN_MS = 4000; // Cooldown entre deux mélanges (4 s)
+const CALC_BANNER_MS = 1200;           // Durée du bandeau "Pavé mélangé !"
+
 let loopId = null;
 let memTimer = null;
 let memRevealTimer = null;
@@ -91,6 +95,22 @@ let stroopWavePending = false;
 let lastStroopTvGame = null;
 let lastStroopMobGame = null;
 
+// État dédié Calcul Express
+let calcCooldownInterval = null;
+let calcBannerTimer = null;
+let calcActiveBadgeTimer = null;
+let calcSpecBadgeTimer = null;
+let calcLastShuffleAt = 0;
+let calcClearedShuffleAt = 0;
+let calcActiveClearedAt = 0;
+let calcSpecClearedAt = 0;
+let calcLocalCooldownUntil = 0;
+let calcShufflePending = false;
+let calcLastRenderedSeed = null;
+let calcLastRenderedIndex = null;
+let lastCalcTvGame = null;
+let lastCalcMobGame = null;
+
 function ensureServerTimeOffset() {
   if (offsetListenerStarted) return;
   offsetListenerStarted = true;
@@ -117,11 +137,23 @@ function clearStroopMobTimers() {
   if (stroopSpecTimer) { clearTimeout(stroopSpecTimer); stroopSpecTimer = null; }
 }
 
+function clearCalcTvTimers() {
+  if (calcBannerTimer) { clearTimeout(calcBannerTimer); calcBannerTimer = null; }
+}
+
+function clearCalcMobTimers() {
+  if (calcCooldownInterval) { clearInterval(calcCooldownInterval); calcCooldownInterval = null; }
+  if (calcActiveBadgeTimer) { clearTimeout(calcActiveBadgeTimer); calcActiveBadgeTimer = null; }
+  if (calcSpecBadgeTimer) { clearTimeout(calcSpecBadgeTimer); calcSpecBadgeTimer = null; }
+}
+
 function stopLoops() {
   if (loopId) { cancelAnimationFrame(loopId); loopId = null; }
   clearMemoryTimers();
   clearStroopTvTimers();
   clearStroopMobTimers();
+  clearCalcTvTimers();
+  clearCalcMobTimers();
   if (flappyCountdownTimer) { clearInterval(flappyCountdownTimer); flappyCountdownTimer = null; }
   if (flappySabTimeout) { clearTimeout(flappySabTimeout); flappySabTimeout = null; }
   if (flappyLiveRef) { off(flappyLiveRef); flappyLiveRef = null; }
@@ -768,6 +800,217 @@ function ensureStroopCooldownLoop() {
   }, 150);
 }
 
+// --- Helpers #8 Calcul Express (pavé Fisher-Yates déterministe + cooldown 4 s) ---
+function getCalcDigits(seed) {
+  const s = Number(seed || 1);
+  if (s <= 1) return [1, 2, 3, 4, 5, 6, 7, 8, 9, 0];
+  const arr = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+  let state = (Math.floor(s) % 2147483647) || 1;
+  for (let i = arr.length - 1; i > 0; i--) {
+    state = (state * 48271) % 2147483647;
+    const j = state % (i + 1);
+    const tmp = arr[i];
+    arr[i] = arr[j];
+    arr[j] = tmp;
+  }
+  return arr;
+}
+
+function applyCalcTvState(g, audio) {
+  const headerEl = document.getElementById("tv-calc-header");
+  const exprEl = document.getElementById("tv-calc-expr");
+  const sabEl = document.getElementById("tv-calc-sab");
+  if (!exprEl) return;
+
+  ensureServerTimeOffset();
+  const idx = g.index || 0;
+  const op = g.ops ? g.ops[idx] : null;
+  if (headerEl) {
+    headerEl.textContent = "#8 · CALCUL EXPRESS (" + (idx + 1) + "/5)";
+  }
+  exprEl.textContent = (op ? op.expr : "") + " = ?";
+
+  const nowServer = Date.now() + serverTimeOffset;
+  const lastShuffleAt = Number(g.lastShuffleAt || 0);
+  const bannerUntil = lastShuffleAt > 0 ? lastShuffleAt + CALC_BANNER_MS : 0;
+  const showBanner = lastShuffleAt > 0 && nowServer < bannerUntil && lastShuffleAt > calcClearedShuffleAt;
+
+  if (lastShuffleAt > calcLastShuffleAt) {
+    calcLastShuffleAt = lastShuffleAt;
+    if (showBanner && audio && audio.playSfx && Math.abs(nowServer - lastShuffleAt) < 10000) {
+      audio.playSfx("flash");
+    }
+  }
+
+  if (calcBannerTimer) { clearTimeout(calcBannerTimer); calcBannerTimer = null; }
+  if (showBanner && sabEl) {
+    sabEl.textContent = "🔀 PAVÉ MÉLANGÉ PAR " + (g.shuffleBy || "le Saboteur") + " !";
+    sabEl.classList.remove("hidden");
+    const waitMs = Math.min(CALC_BANNER_MS + 100, Math.max(0, bannerUntil - nowServer) + 30);
+    calcBannerTimer = setTimeout(() => {
+      calcBannerTimer = null;
+      calcClearedShuffleAt = Math.max(calcClearedShuffleAt, lastShuffleAt);
+      applyCalcTvState(lastCalcTvGame || {}, null);
+    }, waitMs);
+  } else if (sabEl) {
+    sabEl.classList.add("hidden");
+  }
+}
+
+function applyCalcActiveUi(g, audio) {
+  const exprEl = document.getElementById("mob-calc-expr");
+  const headerEl = document.getElementById("mob-calc-header");
+  const sabEl = document.getElementById("mob-calc-sab");
+  const idx = g.index || 0;
+  const op = g.ops ? g.ops[idx] : null;
+  if (headerEl) {
+    headerEl.textContent = "Calcul " + (idx + 1) + "/5";
+  }
+  if (exprEl) {
+    exprEl.textContent = op ? op.expr : "";
+  }
+  if (!sabEl) return;
+
+  ensureServerTimeOffset();
+  const nowServer = Date.now() + serverTimeOffset;
+  const lastShuffleAt = Number(g.lastShuffleAt || 0);
+  const bannerUntil = lastShuffleAt > 0 ? lastShuffleAt + CALC_BANNER_MS : 0;
+  const showBanner = lastShuffleAt > 0 && nowServer < bannerUntil && lastShuffleAt > calcActiveClearedAt;
+
+  if (lastShuffleAt > calcLastShuffleAt) {
+    calcLastShuffleAt = lastShuffleAt;
+    if (showBanner && audio && audio.playSfx && Math.abs(nowServer - lastShuffleAt) < 10000) {
+      audio.playSfx("flash");
+    }
+  }
+
+  if (calcActiveBadgeTimer) { clearTimeout(calcActiveBadgeTimer); calcActiveBadgeTimer = null; }
+  if (showBanner) {
+    sabEl.textContent = "🔀 Pavé mélangé par " + (g.shuffleBy || "le Saboteur") + " !";
+    sabEl.classList.remove("hidden");
+    const waitMs = Math.min(CALC_BANNER_MS + 100, Math.max(0, bannerUntil - nowServer) + 30);
+    calcActiveBadgeTimer = setTimeout(() => {
+      calcActiveBadgeTimer = null;
+      calcActiveClearedAt = Math.max(calcActiveClearedAt, lastShuffleAt);
+      applyCalcActiveUi(lastCalcMobGame || {}, null);
+    }, waitMs);
+  } else {
+    sabEl.classList.add("hidden");
+  }
+}
+
+function applyCalcSpecUi(g, sabName) {
+  const sabEl = document.getElementById("mob-calc-spec-sab");
+  if (!sabEl) return;
+
+  ensureServerTimeOffset();
+  const nowServer = Date.now() + serverTimeOffset;
+  const lastShuffleAt = Number(g.lastShuffleAt || 0);
+  const bannerUntil = lastShuffleAt > 0 ? lastShuffleAt + CALC_BANNER_MS : 0;
+  const showBanner = lastShuffleAt > 0 && nowServer < bannerUntil && lastShuffleAt > calcSpecClearedAt;
+
+  if (calcSpecBadgeTimer) { clearTimeout(calcSpecBadgeTimer); calcSpecBadgeTimer = null; }
+  if (showBanner) {
+    sabEl.textContent = "🔀 " + (g.shuffleBy || sabName) + " a mélangé le pavé !";
+    sabEl.classList.remove("hidden");
+    const waitMs = Math.min(CALC_BANNER_MS + 100, Math.max(0, bannerUntil - nowServer) + 30);
+    calcSpecBadgeTimer = setTimeout(() => {
+      calcSpecBadgeTimer = null;
+      calcSpecClearedAt = Math.max(calcSpecClearedAt, lastShuffleAt);
+      applyCalcSpecUi(lastCalcMobGame || {}, sabName);
+    }, waitMs);
+  } else {
+    sabEl.classList.add("hidden");
+  }
+}
+
+function renderCalcKeypad(gridEl, g, state, callFn, audio) {
+  if (!gridEl) return;
+  const digits = getCalcDigits(g.shuffleSeed || 1);
+  gridEl.innerHTML =
+    digits.map(d => '<button class="btn btn-ghost calc-key" data-d="' + d + '" style="font-size:1.4rem;" type="button">' + d + '</button>').join("") +
+    '<button id="calc-clr" class="btn btn-danger" type="button">⌫</button>' +
+    '<button id="calc-ok" class="btn btn-success" type="button" ' + (calcInput.length === 0 ? "disabled" : "") + '>OK</button>';
+
+  const dispEl = document.getElementById("calc-disp");
+  const okBtn = document.getElementById("calc-ok");
+
+  gridEl.querySelectorAll(".calc-key").forEach(b => b.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    if (calcInput.length < 3) calcInput += b.dataset.d;
+    if (dispEl) dispEl.textContent = calcInput || "_";
+    if (okBtn) okBtn.disabled = calcInput.length === 0;
+  }));
+
+  const clrBtn = document.getElementById("calc-clr");
+  if (clrBtn) {
+    clrBtn.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      calcInput = "";
+      if (dispEl) dispEl.textContent = "_";
+      if (okBtn) okBtn.disabled = true;
+    });
+  }
+
+  if (okBtn) {
+    okBtn.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      if (!calcInput) return;
+      const val = calcInput;
+      calcInput = "";
+      if (dispEl) dispEl.textContent = "_";
+      okBtn.disabled = true;
+      if (audio && audio.playSfx) audio.playSfx("click");
+      callFn("submitAction", { roomId: state.roomId, type: "ANSWER", payload: { value: Number(val) } }).catch(() => {});
+    });
+  }
+}
+
+function updateCalcSabUi(g) {
+  const btn = document.getElementById("btn-calc-shuffle");
+  const statusEl = document.getElementById("mob-calc-sab-status");
+  if (!btn) return;
+
+  ensureServerTimeOffset();
+  const nowServer = Date.now() + serverTimeOffset;
+  const cdUntil = Math.max(Number(g.shuffleCooldownUntil || 0), calcLocalCooldownUntil);
+
+  if (calcShufflePending) {
+    btn.disabled = true;
+    btn.textContent = "⏳ Envoi…";
+    if (statusEl) statusEl.textContent = "Mélange du pavé en cours…";
+    return;
+  }
+
+  if (nowServer < cdUntil) {
+    const rem = Math.max(1, Math.ceil((cdUntil - nowServer) / 1000));
+    btn.disabled = true;
+    btn.textContent = "⏳ Recharge (" + rem + " s)";
+    if (statusEl) statusEl.textContent = "Attends la fin du cooldown avant de remélanger…";
+    ensureCalcCooldownLoop();
+  } else {
+    btn.disabled = false;
+    btn.textContent = "🔀 MÉLANGER";
+    if (statusEl) statusEl.textContent = "Prêt ! Mélange son pavé (recharge " + Math.round(CALC_SHUFFLE_COOLDOWN_MS / 1000) + " s).";
+    if (calcCooldownInterval) {
+      clearInterval(calcCooldownInterval);
+      calcCooldownInterval = null;
+    }
+  }
+}
+
+function ensureCalcCooldownLoop() {
+  if (calcCooldownInterval) return;
+  calcCooldownInterval = setInterval(() => {
+    if (!document.getElementById("btn-calc-shuffle")) {
+      clearInterval(calcCooldownInterval);
+      calcCooldownInterval = null;
+      return;
+    }
+    updateCalcSabUi(lastCalcMobGame || {});
+  }, 150);
+}
+
 // ==========================================
 // RENDU TV (HÔTE)
 // ==========================================
@@ -791,6 +1034,9 @@ export function renderTv(container, state, { callFn, audio }) {
     stroopLastWaveAt = 0;
     stroopClearedWaveAt = 0;
     lastStroopTvGame = null;
+    calcLastShuffleAt = 0;
+    calcClearedShuffleAt = 0;
+    lastCalcTvGame = null;
   }
 
   // #3 FLAPPY CLIMB — Miroir en direct 60 fps depuis /live/{roundId}
@@ -1123,15 +1369,23 @@ export function renderTv(container, state, { callFn, audio }) {
 
   // #8 CALCUL EXPRESS
   if (cr.gameId === 8) {
-    const op = g.ops ? g.ops[g.index || 0] : null;
+    lastCalcTvGame = g;
+    if (document.getElementById("tv-calc-panel")) {
+      applyCalcTvState(g, audio);
+      return;
+    }
+
     container.innerHTML =
       '<div class="arena-tv" style="background-image:url(\'assets/minigames/bg-arcade-tv.webp\');">' +
-        '<div class="arena-panel">' +
-          '<div style="color:var(--accent-2);font-weight:700;">#8 · CALCUL EXPRESS (' + ((g.index || 0) + 1) + '/5)</div>' +
-          '<h1 style="font-family:var(--font-title);font-size:4rem;margin:20px 0;color:var(--accent);">' + (op ? op.expr : "") + ' = ?</h1>' +
+        '<div id="tv-calc-panel" class="arena-panel">' +
+          '<div id="tv-calc-header" style="color:var(--accent-2);font-weight:700;">#8 · CALCUL EXPRESS (1/5)</div>' +
+          '<div id="tv-calc-sab" class="calc-sab-banner hidden"></div>' +
+          '<h1 id="tv-calc-expr" style="font-family:var(--font-title);font-size:4rem;margin:20px 0;color:var(--accent);"></h1>' +
           '<p style="color:var(--text-muted);">15 secondes max · 1 erreur = fin de l\'essai !</p>' +
         '</div>' +
       '</div>';
+
+    applyCalcTvState(g, audio);
     return;
   }
 
@@ -1185,6 +1439,15 @@ export function renderMobile(container, state, { callFn, audio }) {
     stroopLocalCooldownUntil = 0;
     stroopWavePending = false;
     lastStroopMobGame = null;
+    calcLastShuffleAt = 0;
+    calcClearedShuffleAt = 0;
+    calcActiveClearedAt = 0;
+    calcSpecClearedAt = 0;
+    calcLocalCooldownUntil = 0;
+    calcShufflePending = false;
+    calcLastRenderedSeed = null;
+    calcLastRenderedIndex = null;
+    lastCalcMobGame = null;
   }
 
   // --- #3 FLAPPY CLIMB ---
@@ -1789,44 +2052,107 @@ export function renderMobile(container, state, { callFn, audio }) {
 
   // --- #8 CALCUL EXPRESS ---
   if (cr.gameId === 8) {
-    if (!isActive) {
-      container.innerHTML =
-        '<div class="mobile-shell card" style="text-align:center;">' +
-          '<h2 style="font-family:var(--font-title);color:var(--accent);">🔀 Mélange son pavé !</h2>' +
-          '<button id="btn-calc-shuffle" class="btn btn-danger big-buzzer">🔀 MÉLANGER</button>' +
-        '</div>';
-      document.getElementById("btn-calc-shuffle").addEventListener("click", () => {
-        audio.playSfx("click");
-        callFn("submitAction", { roomId: state.roomId, type: "SHUFFLE" });
-      });
+    lastCalcMobGame = g;
+
+    if (isActive) {
+      const idx = g.index || 0;
+      const seed = g.shuffleSeed || 1;
+      const op = g.ops ? g.ops[idx] : null;
+
+      if (!document.getElementById("mob-calc-active")) {
+        container.innerHTML =
+          '<div id="mob-calc-active" class="mobile-shell card" style="text-align:center;">' +
+            '<div id="mob-calc-header" style="color:var(--accent-2);font-weight:700;font-size:0.85rem;">Calcul ' + (idx + 1) + '/5</div>' +
+            '<div id="mob-calc-sab" class="calc-sab-badge hidden"></div>' +
+            '<div style="font-size:1.7rem;font-family:var(--font-title);color:var(--accent);margin-top:4px;">' +
+              '<span id="mob-calc-expr">' + (op ? op.expr : "") + '</span> = <span id="calc-disp">' + (calcInput || "_") + '</span>' +
+            '</div>' +
+            '<div id="mob-calc-grid" style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:14px 0;"></div>' +
+          '</div>';
+      }
+
+      const idxChanged = calcLastRenderedIndex !== null && calcLastRenderedIndex !== idx;
+      const seedChanged = calcLastRenderedSeed !== seed;
+
+      if (idxChanged) {
+        calcInput = "";
+        const dispEl = document.getElementById("calc-disp");
+        if (dispEl) dispEl.textContent = "_";
+      }
+
+      if (calcLastRenderedSeed === null || seedChanged || idxChanged) {
+        renderCalcKeypad(document.getElementById("mob-calc-grid"), g, state, callFn, audio);
+        calcLastRenderedSeed = seed;
+        calcLastRenderedIndex = idx;
+      }
+
+      applyCalcActiveUi(g, audio);
       return;
     }
 
-    const op = g.ops ? g.ops[g.index || 0] : null;
-    const digits = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].sort((a, b) => Math.sin(a * (g.shuffleSeed || 1)) - Math.sin(b * (g.shuffleSeed || 1)));
+    if (role === "saboteur") {
+      if (document.getElementById("btn-calc-shuffle")) {
+        updateCalcSabUi(g);
+        return;
+      }
+
+      container.innerHTML =
+        '<div class="mobile-shell card" style="text-align:center;gap:12px;">' +
+          '<h2 style="font-family:var(--font-title);color:var(--accent);">😈 Tu es le Saboteur !</h2>' +
+          '<p id="mob-calc-sab-status" style="color:var(--text-muted);font-size:0.92rem;margin:0;">Prêt ! Mélange son pavé (recharge ' + Math.round(CALC_SHUFFLE_COOLDOWN_MS / 1000) + ' s).</p>' +
+          '<button id="btn-calc-shuffle" class="btn btn-danger big-buzzer calc-sab-btn" type="button">🔀 MÉLANGER</button>' +
+        '</div>';
+
+      const shuffleBtn = document.getElementById("btn-calc-shuffle");
+      shuffleBtn.addEventListener("click", () => {
+        if (calcShufflePending) return;
+        ensureServerTimeOffset();
+        const nowServer = Date.now() + serverTimeOffset;
+        const latest = lastCalcMobGame || {};
+        const cdUntil = Math.max(Number(latest.shuffleCooldownUntil || 0), calcLocalCooldownUntil);
+        if (nowServer < cdUntil) {
+          updateCalcSabUi(latest);
+          return;
+        }
+
+        calcShufflePending = true;
+        updateCalcSabUi(latest);
+        callFn("submitAction", { roomId: state.roomId, type: "SHUFFLE" })
+          .then((res) => {
+            calcShufflePending = false;
+            if (res && res.ok) {
+              calcLocalCooldownUntil = Number(res.shuffleCooldownUntil || (Date.now() + serverTimeOffset + CALC_SHUFFLE_COOLDOWN_MS));
+              if (audio && audio.playSfx) audio.playSfx("click");
+            }
+            updateCalcSabUi(lastCalcMobGame || {});
+          })
+          .catch(() => {
+            calcShufflePending = false;
+            updateCalcSabUi(lastCalcMobGame || {});
+          });
+      });
+
+      updateCalcSabUi(g);
+      return;
+    }
+
+    const sabUid = Object.keys(cr.roles || {}).find(u => cr.roles[u] === "saboteur");
+    const sabName = sabUid && state.pub.players[sabUid] ? state.pub.players[sabUid].pseudo : "le saboteur";
+    const activeName = activePlayer && activePlayer.pseudo ? activePlayer.pseudo : "le joueur";
+
+    if (document.getElementById("mob-calc-spec")) {
+      applyCalcSpecUi(g, sabName);
+      return;
+    }
+
     container.innerHTML =
-      '<div class="mobile-shell card" style="text-align:center;">' +
-        '<div style="font-size:1.6rem;font-family:var(--font-title);color:var(--accent);">' + (op ? op.expr : "") + ' = <span id="calc-disp">' + (calcInput || "_") + '</span></div>' +
-        '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:14px 0;">' +
-          digits.map(d => '<button class="btn btn-ghost calc-key" data-d="' + d + '" style="font-size:1.4rem;">' + d + '</button>').join("") +
-          '<button id="calc-clr" class="btn btn-danger">⌫</button>' +
-          '<button id="calc-ok" class="btn btn-success">OK</button>' +
-        '</div>' +
+      '<div id="mob-calc-spec" class="mobile-shell card" style="text-align:center;gap:10px;">' +
+        '<h2 style="font-family:var(--font-title);">🧮 Calcul Express</h2>' +
+        '<p style="color:var(--text-muted);margin:0;">Regarde <strong>' + activeName + '</strong> sur la TV !<br/>Saboteur : <strong>' + sabName + '</strong></p>' +
+        '<div id="mob-calc-spec-sab" class="calc-sab-badge hidden"></div>' +
       '</div>';
-    container.querySelectorAll(".calc-key").forEach(b => b.addEventListener("pointerdown", () => {
-      if (calcInput.length < 3) calcInput += b.dataset.d;
-      document.getElementById("calc-disp").textContent = calcInput;
-    }));
-    document.getElementById("calc-clr").addEventListener("pointerdown", () => {
-      calcInput = "";
-      document.getElementById("calc-disp").textContent = "_";
-    });
-    document.getElementById("calc-ok").addEventListener("pointerdown", () => {
-      const val = calcInput;
-      calcInput = "";
-      audio.playSfx("click");
-      callFn("submitAction", { roomId: state.roomId, type: "ANSWER", payload: { value: Number(val) } });
-    });
+
+    applyCalcSpecUi(g, sabName);
     return;
   }
 
