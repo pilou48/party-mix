@@ -430,8 +430,15 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
     const saboteur = randItem(others);
     roles[saboteur] = "saboteur";
     others.filter(id => id !== saboteur).forEach(id => { roles[id] = "bettor"; });
-  } else if (gameId === 13 || gameId === 14) {
-    // Duels : adversaire choisi (auto si 2P, aléatoire ici pour fluidité 1er déploiement)
+  } else if (gameId === 13) {
+    // Pierre-Feuille-Ciseaux : auto à 2 joueurs, choix par le joueur actif à 3+
+    if (is2P) {
+      roles[others[0]] = "duelist";
+    } else {
+      others.forEach(id => { roles[id] = "candidate"; });
+    }
+  } else if (gameId === 14) {
+    // Clavier Fou : adversaire tiré au sort (à 2P : l'autre joueur)
     const opp = randItem(others);
     roles[opp] = "duelist";
     others.filter(id => id !== opp).forEach(id => { roles[id] = "bettor"; });
@@ -476,12 +483,11 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
   } else if (gameId === 4) {
     gamePublic.signal = "IDLE";
     gamePublic.lastFakeAt = 0;
-    // Le vert est déclenché par le saboteur (trapper), sinon auto au bout de 15 s
   } else if (gameId === 5) {
     const deck = shuffle([1, 2, 3, 4, 5, 6, 7, 8, 9]);
     const targets = shuffle(deck).slice(0, 2);
     gamePublic.step = "MEMORIZE";
-    gamePublic.cards = deck; // masqué côté client après 12s, et effacé du public au passage GUESS
+    gamePublic.cards = deck;
     gamePublic.targets = targets;
     gameSecret.deck = deck;
     gameSecret.targets = targets;
@@ -552,12 +558,31 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
 
     gameSecret.questions = selected;
   } else if (gameId === 13) {
-    const duelist = Object.keys(roles).find(u => roles[u] === "duelist");
-    gamePublic.duelists = [activeUid, duelist];
-    gamePublic.scores = { [activeUid]: 0, [duelist]: 0 };
     gamePublic.subRound = 1;
     gamePublic.maxSubRounds = 5;
+    gamePublic.playedUids = {};
+    gamePublic.lastMoves = null;
+    gamePublic.lastWinner = null;
+    gamePublic.isMatchOver = false;
+    gamePublic.revealDeadline = null;
     gameSecret.moves = {};
+
+    if (is2P) {
+      const duelist = others[0];
+      gamePublic.step = "PLAY";
+      gamePublic.duelists = [activeUid, duelist];
+      gamePublic.scores = { [activeUid]: 0, [duelist]: 0 };
+      gamePublic.lockState = "PLAY";
+      gamePublic.selectDeadline = null;
+      gamePublic.moveDeadline = Date.now() + 15000;
+    } else {
+      gamePublic.step = "SELECT_OPPONENT";
+      gamePublic.duelists = [activeUid];
+      gamePublic.scores = {};
+      gamePublic.lockState = "SELECT";
+      gamePublic.selectDeadline = Date.now() + 15000;
+      gamePublic.moveDeadline = null;
+    }
   } else if (gameId === 14) {
     const duelist = Object.keys(roles).find(u => roles[u] === "duelist");
     gamePublic.duelists = [activeUid, duelist];
@@ -654,7 +679,7 @@ exports.submitAction = onCall(async (req) => {
   // JEU #1 : VÉRITÉ DU GROUPE
   if (gid === 1) {
     if (type === "LOCK_BLUFF" && uid === cr.activeUid && cr.is2P) {
-      await ref.child("secrets/round/game/activeTruth").set(payload.value); // "TRUTH" | "LIE"
+      await ref.child("secrets/round/game/activeTruth").set(payload.value);
       await ref.child("public/currentRound/game").update({ step: "SPEAK", deadline: Date.now() + 30000 });
       return { ok: true };
     }
@@ -709,8 +734,8 @@ exports.submitAction = onCall(async (req) => {
 
   // JEU #4 : RÉFLEXE ÉCLAIR
   if (gid === 4) {
-    const REFLEX_MAX_REACTION_MS = 800;   // Ajustable si besoin (compense la latence réseau)
-    const REFLEX_AUTO_GO_MIN_MS = 14500;  // Tolérance serveur pour le déclenchement auto à 15 s
+    const REFLEX_MAX_REACTION_MS = 800;
+    const REFLEX_AUTO_GO_MIN_MS = 14500;
 
     if (type === "FAKE_FLASH" && cr.roles[uid] === "trapper") {
       if (cr.game.signal === "GO" || (sec.game && sec.game.greenAt)) return { ok: false };
@@ -745,7 +770,6 @@ exports.submitAction = onCall(async (req) => {
       const now = Date.now();
       const greenAt = sec.game && sec.game.greenAt ? Number(sec.game.greenAt) : 0;
       if (!greenAt || now < greenAt) {
-        // Faux départ : -1 actif, +1 saboteur
         const trapped = (now - (cr.game.lastFakeAt || 0)) <= 1200;
         return await finishReflex(
           roomId,
@@ -832,8 +856,8 @@ exports.submitAction = onCall(async (req) => {
 
   // JEU #7 : PIÈGE DES COULEURS (STROOP)
   if (gid === 7) {
-    const STROOP_WAVE_DURATION_MS = 2000; // Durée du brouillage (2 s)
-    const STROOP_WAVE_COOLDOWN_MS = 4000; // Recharge après la fin du brouillage (4 s)
+    const STROOP_WAVE_DURATION_MS = 2000;
+    const STROOP_WAVE_COOLDOWN_MS = 4000;
 
     if (type === "WAVE") {
       if (cr.roles[uid] !== "saboteur") return { ok: false, reason: "NOT_SABOTEUR" };
@@ -879,7 +903,7 @@ exports.submitAction = onCall(async (req) => {
 
   // JEU #8 : CALCUL EXPRESS
   if (gid === 8) {
-    const CALC_SHUFFLE_COOLDOWN_MS = 4000; // Cooldown entre deux mélanges (4 s)
+    const CALC_SHUFFLE_COOLDOWN_MS = 4000;
 
     if (type === "SHUFFLE") {
       if (cr.roles[uid] !== "saboteur") return { ok: false, reason: "NOT_SABOTEUR" };
@@ -960,7 +984,6 @@ exports.submitAction = onCall(async (req) => {
       if (!text) return { ok: false, reason: "EMPTY" };
 
       const now = Date.now();
-      // Anti double/triple envoi accidentel sur un seul clic (600 ms)
       const lastGuessRef = ref.child(`secrets/round/game/lastGuessAt/${uid}`);
       const lgTx = await lastGuessRef.transaction((cur) => {
         if (cur === null) return now;
@@ -976,7 +999,6 @@ exports.submitAction = onCall(async (req) => {
         return { ok: false, reason: "ALREADY_FOUND", attemptsLeft: 0 };
       }
 
-      // Incrément atomique des essais (max 3)
       const attRef = ref.child(`secrets/round/game/attempts/${uid}`);
       const attTx = await attRef.transaction((cur) => {
         const n = Number(cur || 0);
@@ -1001,7 +1023,6 @@ exports.submitAction = onCall(async (req) => {
         await ref.child("public/currentRound/game/foundCount").set(updatedFoundOrder.length);
       }
 
-      // Vérifier si tous les devineurs ont trouvé ou épuisé leurs 3 essais
       const [attSnap, foSnap] = await Promise.all([
         ref.child("secrets/round/game/attempts").get(),
         ref.child("secrets/round/game/foundOrder").get()
@@ -1028,8 +1049,8 @@ exports.submitAction = onCall(async (req) => {
 
       const lockRef = ref.child("public/currentRound/game/lockState");
       const tx = await lockRef.transaction((cur) => {
-        if (cur === null) return null; // Laisse Firebase relire la vraie valeur serveur
-        if (cur !== "OPEN") return;    // Déjà pris par un autre joueur
+        if (cur === null) return null;
+        if (cur !== "OPEN") return;
         return uid;
       }, undefined, false);
 
@@ -1154,36 +1175,65 @@ exports.submitAction = onCall(async (req) => {
     }
   }
 
-  // JEU #13 : PIERRE-FEUILLE-CISEAUX
+  // JEU #13 : PIERRE-FEUILLE-CISEAUX (choix adversaire + reveal 3,2 s)
   if (gid === 13) {
-    if (type === "MOVE" && cr.game.duelists.includes(uid)) {
-      await ref.child(`secrets/round/game/moves/${uid}`).set(payload.move); // rock | paper | scissors
+    const g = cr.game || {};
+
+    if (type === "SELECT_OPPONENT" && g.step === "SELECT_OPPONENT") {
+      const now = Date.now();
+      const isActive = uid === cr.activeUid;
+      const isAutoAllowed =
+        Boolean(payload && payload.auto) &&
+        uid === pub.hostUid &&
+        now >= Number(g.selectDeadline || 0) - 300;
+      if (!isActive && !isAutoAllowed) {
+        return { ok: false, reason: "NOT_ALLOWED" };
+      }
+      return await lockPfcOpponent(roomId, payload && payload.targetUid);
+    }
+
+    if (type === "MOVE" && g.step === "PLAY") {
+      const duelists = Array.isArray(g.duelists) ? g.duelists : [];
+      if (!duelists.includes(uid)) return { ok: false, reason: "NOT_DUELIST" };
+
+      const move = String((payload && payload.move) || "");
+      if (!["rock", "paper", "scissors"].includes(move)) {
+        return { ok: false, reason: "INVALID_MOVE" };
+      }
+
+      const moveRef = ref.child(`secrets/round/game/moves/${uid}`);
+      const mTx = await moveRef.transaction((cur) => {
+        if (cur) return; // Déjà joué sur cette manche
+        return move;
+      }, undefined, false);
+      if (!mTx.committed || mTx.snapshot.val() !== move) {
+        return { ok: false, reason: "ALREADY_MOVED" };
+      }
+
+      await ref.child(`public/currentRound/game/playedUids/${uid}`).set(true);
+
       const mSnap = await ref.child("secrets/round/game/moves").get();
       const moves = mSnap.val() || {};
-      const [p1, p2] = cr.game.duelists;
-      if (moves[p1] && moves[p2]) {
-        const m1 = moves[p1], m2 = moves[p2];
-        const scores = { ...cr.game.scores };
-        if (m1 !== m2) {
-          const p1Wins = (m1 === "rock" && m2 === "scissors") || (m1 === "paper" && m2 === "rock") || (m1 === "scissors" && m2 === "paper");
-          if (p1Wins) scores[p1]++; else scores[p2]++;
-        }
-        const sub = cr.game.subRound;
-        await ref.child("secrets/round/game/moves").remove();
-        await ref.child("public/currentRound/game").update({
-          lastMoves: { [p1]: m1, [p2]: m2 },
-          scores,
-          subRound: sub + 1
-        });
-        if (scores[p1] >= 2 || scores[p2] >= 2 || sub >= 5) {
-          if (scores[p1] === scores[p2]) {
-            return await concludeRound(roomId, {}, "DRAW", "Égalité après 5 manches ! Paris annulés.");
-          }
-          const winner = scores[p1] > scores[p2] ? p1 : p2;
-          return await concludeRound(roomId, { [winner]: 2 }, winner, `${pub.players[winner].pseudo} remporte le duel !`);
-        }
+      const [p1, p2] = duelists;
+      if (p1 && p2 && moves[p1] && moves[p2]) {
+        return await resolvePfcSubRound(roomId, false);
       }
-      return { ok: true };
+      return { ok: true, locked: true, move };
+    }
+
+    if (type === "TIMEOUT_MOVE" && uid === pub.hostUid && g.step === "PLAY") {
+      if (Date.now() < Number(g.moveDeadline || 0) - 300) {
+        return { ok: false, reason: "NOT_EXPIRED" };
+      }
+      return await resolvePfcSubRound(roomId, true);
+    }
+
+    if (type === "NEXT_SUBROUND" && g.step === "REVEAL") {
+      const duelists = Array.isArray(g.duelists) ? g.duelists : [];
+      if (uid !== pub.hostUid && !duelists.includes(uid)) {
+        return { ok: false, reason: "NOT_ALLOWED" };
+      }
+      return await advancePfcSubRound(roomId);
     }
   }
 
@@ -1257,17 +1307,33 @@ exports.advancePhase = onCall(async (req) => {
     if (pub.currentRound && pub.currentRound.gameId === 12) {
       updates["public/currentRound/game/questionDeadline"] = Date.now() + 15000;
     }
+    if (pub.currentRound && pub.currentRound.gameId === 13) {
+      updates["public/currentRound/game/moveDeadline"] = Date.now() + 15000;
+    }
     await getRoomRef(roomId).update(updates);
     return { ok: true, phase: "PLAYING" };
   }
 
   if (pub.phase === "PLAYING" && pub.currentRound) {
-    // Clôture sur timeout
     const gid = pub.currentRound.gameId;
     if (gid === 1) return await finishVerite(roomId);
     if (gid === 2) return await finishPotes(roomId);
     if (gid === 10 || gid === 11) return await finishMimeOrPictionary(roomId);
     if (gid === 12) return await finishQuiz(roomId);
+    if (gid === 13) {
+      const g = pub.currentRound.game || {};
+      if (g.step === "SELECT_OPPONENT") return await lockPfcOpponent(roomId, null);
+      if (g.step === "REVEAL") return await advancePfcSubRound(roomId);
+      const [p1, p2] = g.duelists || [];
+      const sc = g.scores || {};
+      const s1 = Number(sc[p1] || 0), s2 = Number(sc[p2] || 0);
+      if (p1 && p2 && s1 !== s2) {
+        const winner = s1 > s2 ? p1 : p2;
+        const winName = (pub.players[winner] && pub.players[winner].pseudo) || "Joueur";
+        return await concludeRound(roomId, { [winner]: 2 }, winner, `${winName} remporte le duel (${Math.max(s1, s2)}-${Math.min(s1, s2)}) !`);
+      }
+      return await concludeRound(roomId, {}, "DRAW", "Duel interrompu — égalité !");
+    }
     if (gid === 4) return await finishReflex(roomId, false, "Temps écoulé !");
     if (gid === 5) {
       if (pub.currentRound.game && pub.currentRound.game.step === "REVEAL") {
@@ -1280,7 +1346,6 @@ exports.advancePhase = onCall(async (req) => {
   }
 
   if (pub.phase === "ROUND_RESULT") {
-    // Si mode test 1 à 1 : retour direct au lobby !
     if (pub.testMode) {
       await getRoomRef(roomId).update({
         "public/phase": "LOBBY",
@@ -1290,7 +1355,6 @@ exports.advancePhase = onCall(async (req) => {
       });
       return { ok: true, phase: "LOBBY" };
     }
-    // Sinon : vérifier les roues en attente
     if (pub.wheelQueue && pub.wheelQueue.length > 0) {
       return await spinNextWheelInternal(roomId);
     }
@@ -1318,6 +1382,222 @@ exports.advancePhase = onCall(async (req) => {
 });
 
 // --- RÉSOLUTIONS DE SCORES, BOUCLIER, DOUBLE MISE, PARIS ---
+
+async function lockPfcOpponent(roomId, requestedTargetUid) {
+  const ref = getRoomRef(roomId);
+  const stepRef = ref.child("public/currentRound/game/step");
+  const tx = await stepRef.transaction((cur) => {
+    if (cur === null) return null;
+    if (cur !== "SELECT_OPPONENT") return;
+    return "LOCKING_OPPONENT";
+  }, undefined, false);
+
+  if (!tx.committed || tx.snapshot.val() !== "LOCKING_OPPONENT") {
+    return { ok: true, alreadySelected: true };
+  }
+
+  try {
+    const room = await loadRoom(roomId);
+    const pub = room.public;
+    const cr = pub.currentRound;
+    if (!cr || cr.gameId !== 13 || pub.phase !== "PLAYING") {
+      return { ok: true, alreadyChanged: true };
+    }
+
+    const playerIds = getOrderedPlayerIds(pub);
+    const others = playerIds.filter(u => u !== cr.activeUid);
+    if (others.length === 0) {
+      await stepRef.set("SELECT_OPPONENT").catch(() => {});
+      return { ok: false, reason: "NO_OPPONENT" };
+    }
+
+    const targetUid = requestedTargetUid && others.includes(requestedTargetUid)
+      ? requestedTargetUid
+      : randItem(others);
+
+    const roles = {};
+    roles[cr.activeUid] = "active";
+    roles[targetUid] = "duelist";
+    const bettors = others.filter(u => u !== targetUid);
+    bettors.forEach(u => { roles[u] = "bettor"; });
+
+    const meta = MINIGAMES[13];
+    const canBet = Boolean(meta && meta.betting && bettors.length > 0);
+    const now = Date.now();
+
+    const updates = {
+      "public/currentRound/roles": roles,
+      "public/currentRound/bettingOpen": canBet,
+      "public/currentRound/betDeadline": canBet ? now + 5000 : null,
+      "public/currentRound/betsCount": 0,
+      "public/currentRound/game/step": "PLAY",
+      "public/currentRound/game/duelists": [cr.activeUid, targetUid],
+      "public/currentRound/game/scores": { [cr.activeUid]: 0, [targetUid]: 0 },
+      "public/currentRound/game/playedUids": {},
+      "public/currentRound/game/lastMoves": null,
+      "public/currentRound/game/lastWinner": null,
+      "public/currentRound/game/isMatchOver": false,
+      "public/currentRound/game/lockState": "PLAY",
+      "public/currentRound/game/selectDeadline": null,
+      "public/currentRound/game/moveDeadline": canBet ? null : now + 15000,
+      "public/currentRound/game/revealDeadline": null,
+      "public/phase": canBet ? "BETTING" : "PLAYING",
+      "public/updatedAt": now,
+      "secrets/round/bets": {},
+      "secrets/round/game/moves": null
+    };
+
+    await ref.update(updates);
+    return {
+      ok: true,
+      targetUid,
+      phase: canBet ? "BETTING" : "PLAYING",
+      duelists: [cr.activeUid, targetUid]
+    };
+  } catch (err) {
+    await stepRef.set("SELECT_OPPONENT").catch(() => {});
+    throw err;
+  }
+}
+
+async function resolvePfcSubRound(roomId, forceAuto) {
+  const ref = getRoomRef(roomId);
+  const lockRef = ref.child("public/currentRound/game/lockState");
+  const tx = await lockRef.transaction((cur) => {
+    if (cur === null) return null;
+    if (cur !== "PLAY") return;
+    return "RESOLVING";
+  }, undefined, false);
+
+  if (!tx.committed || tx.snapshot.val() !== "RESOLVING") {
+    return { ok: true, alreadyResolving: true };
+  }
+
+  try {
+    const room = await loadRoom(roomId);
+    const pub = room.public;
+    const cr = pub.currentRound;
+    if (!cr || cr.gameId !== 13 || pub.phase !== "PLAYING") {
+      return { ok: true, alreadyFinished: true };
+    }
+
+    const g = cr.game || {};
+    const [p1, p2] = g.duelists || [];
+    if (!p1 || !p2) {
+      await lockRef.set("PLAY").catch(() => {});
+      return { ok: false };
+    }
+
+    const secMoves = (room.secrets && room.secrets.round && room.secrets.round.game && room.secrets.round.game.moves) || {};
+    let m1 = secMoves[p1];
+    let m2 = secMoves[p2];
+
+    const choices = ["rock", "paper", "scissors"];
+    if (forceAuto) {
+      if (!choices.includes(m1)) m1 = randItem(choices);
+      if (!choices.includes(m2)) m2 = randItem(choices);
+    } else if (!choices.includes(m1) || !choices.includes(m2)) {
+      await lockRef.set("PLAY").catch(() => {});
+      return { ok: true, waiting: true };
+    }
+
+    const scores = { ...(g.scores || {}) };
+    scores[p1] = Number(scores[p1] || 0);
+    scores[p2] = Number(scores[p2] || 0);
+    let lastWinner = "DRAW";
+    if (m1 !== m2) {
+      const p1Wins =
+        (m1 === "rock" && m2 === "scissors") ||
+        (m1 === "paper" && m2 === "rock") ||
+        (m1 === "scissors" && m2 === "paper");
+      if (p1Wins) {
+        scores[p1] += 1;
+        lastWinner = p1;
+      } else {
+        scores[p2] += 1;
+        lastWinner = p2;
+      }
+    }
+
+    const sub = Number(g.subRound || 1);
+    const maxSub = Number(g.maxSubRounds || 5);
+    const isMatchOver = scores[p1] >= 2 || scores[p2] >= 2 || sub >= maxSub;
+    const now = Date.now();
+
+    await ref.child("secrets/round/game/moves").remove();
+    await ref.child("public/currentRound/game").update({
+      step: "REVEAL",
+      lastMoves: { [p1]: m1, [p2]: m2 },
+      lastWinner,
+      scores,
+      playedUids: {},
+      isMatchOver,
+      lockState: "REVEALED",
+      moveDeadline: null,
+      revealDeadline: now + 3200
+    });
+
+    return { ok: true, step: "REVEAL", lastWinner, scores, isMatchOver };
+  } catch (err) {
+    await lockRef.set("PLAY").catch(() => {});
+    throw err;
+  }
+}
+
+async function advancePfcSubRound(roomId) {
+  const ref = getRoomRef(roomId);
+  const stepRef = ref.child("public/currentRound/game/step");
+  const tx = await stepRef.transaction((cur) => {
+    if (cur === null) return null;
+    if (cur !== "REVEAL") return;
+    return "ADVANCING";
+  }, undefined, false);
+
+  if (!tx.committed || tx.snapshot.val() !== "ADVANCING") {
+    return { ok: true, alreadyAdvancing: true };
+  }
+
+  try {
+    const room = await loadRoom(roomId);
+    const pub = room.public;
+    const cr = pub.currentRound;
+    if (!cr || cr.gameId !== 13 || pub.phase !== "PLAYING") {
+      return { ok: true, alreadyFinished: true };
+    }
+
+    const g = cr.game || {};
+    const [p1, p2] = g.duelists || [];
+    const scores = g.scores || {};
+    const s1 = Number(scores[p1] || 0);
+    const s2 = Number(scores[p2] || 0);
+    const sub = Number(g.subRound || 1);
+
+    if (g.isMatchOver || s1 >= 2 || s2 >= 2 || sub >= Number(g.maxSubRounds || 5)) {
+      if (s1 === s2) {
+        return await concludeRound(roomId, {}, "DRAW", `Égalité (${s1}-${s2}) après ${sub} manches ! Paris annulés.`);
+      }
+      const winner = s1 > s2 ? p1 : p2;
+      const winName = (pub.players[winner] && pub.players[winner].pseudo) || "Joueur";
+      return await concludeRound(roomId, { [winner]: 2 }, winner, `${winName} remporte le duel (${Math.max(s1, s2)}-${Math.min(s1, s2)}) !`);
+    }
+
+    await ref.child("public/currentRound/game").update({
+      step: "PLAY",
+      subRound: sub + 1,
+      playedUids: {},
+      lastMoves: null,
+      lastWinner: null,
+      isMatchOver: false,
+      lockState: "PLAY",
+      moveDeadline: Date.now() + 15000,
+      revealDeadline: null
+    });
+    return { ok: true, step: "PLAY", subRound: sub + 1 };
+  } catch (err) {
+    await stepRef.set("REVEAL").catch(() => {});
+    throw err;
+  }
+}
 
 async function handleQuizWrongAttempt(roomId, uid, text, byTimeout) {
   const ref = getRoomRef(roomId);
@@ -1421,7 +1701,7 @@ async function finishQuiz(roomId) {
 
       if (is2P) {
         if (rank === 1) roleScores[u] = isActive ? 3 : 2;
-        else roleScores[u] = isActive ? -1 : 0; // 2 joueurs : 2e (= dernier) = 0 (non-actif) / -1 (actif)
+        else roleScores[u] = isActive ? -1 : 0;
       } else if (rank === 1 && s > 0) {
         roleScores[u] = isActive ? 3 : 2;
       } else if (rank === 2 && s > 0) {
@@ -1529,8 +1809,8 @@ async function finishMemoryReveal(roomId) {
   const ref = getRoomRef(roomId);
   const stepRef = ref.child("public/currentRound/game/step");
   const tx = await stepRef.transaction((cur) => {
-    if (cur === null) return null; // Laisse Firebase relire la valeur serveur au 1er appel
-    if (cur !== "REVEAL") return;  // Annule si déjà en cours ou clôturé
+    if (cur === null) return null;
+    if (cur !== "REVEAL") return;
     return "FINISHING";
   }, undefined, false);
 
@@ -1548,7 +1828,6 @@ async function finishMemoryReveal(roomId) {
     const summary = gSec.pendingSummary || (ok ? "Mémoire d'éléphant !" : "Raté !");
     return await finishSolo(roomId, ok, summary);
   } catch (err) {
-    // Remet en REVEAL pour permettre un nouvel essai si une erreur serveur survient
     await stepRef.set("REVEAL").catch(() => {});
     throw err;
   }
@@ -1600,16 +1879,14 @@ async function concludeRound(roomId, roleScores, outcome, summary) {
     const p = { ...pub.players[uid] };
     let delta = roleScores[uid] || 0;
 
-    // Double Mise : +1 uniquement sur un gain positif de rôle
     if (delta > 0 && p.doubleMise) {
       delta += 1;
       p.doubleMise = false;
     }
 
-    // Résolution des paris (distincts du rôle, annulés si DRAW)
     if (cr.roles[uid] === "bettor") {
       if (p.brake) {
-        p.brake = false; // Consomme Coup de frein
+        p.brake = false;
       } else if (bets[uid] && outcome !== "DRAW") {
         const wonBet = bets[uid] === outcome;
         if (wonBet && delta === 0) delta = 1;
@@ -1617,7 +1894,6 @@ async function concludeRound(roomId, roleScores, outcome, summary) {
       }
     }
 
-    // Bouclier : absorbe tout recul négatif effectivement applicable
     if (delta < 0 && p.pos > 0 && p.shield) {
       delta = 0;
       p.shield = false;
@@ -1629,7 +1905,6 @@ async function concludeRound(roomId, roleScores, outcome, summary) {
 
     updates[`public/players/${uid}`] = p;
 
-    // File des roues spéciales si arrêt sur case spéciale (hors mode test)
     if (!pub.testMode && p.pos !== oldPos) {
       const specialType = LADDERS[p.color].special[p.pos];
       if (specialType) {
@@ -1638,7 +1913,6 @@ async function concludeRound(roomId, roleScores, outcome, summary) {
     }
   }
 
-  // Trier wheelQueue dans l'ordre du tour à partir du joueur actif
   const activeIdx = playerIds.indexOf(cr.activeUid);
   wheelQueue.sort((a, b) => {
     const da = (playerIds.indexOf(a.uid) - activeIdx + playerIds.length) % playerIds.length;
@@ -1666,7 +1940,6 @@ async function spinNextWheelInternal(roomId) {
   const entry = queue.shift();
   const p = pub.players[entry.uid];
 
-  // Annuler si le joueur a quitté sa case spéciale avant résolution
   if (!entry.test && p.pos !== entry.posAtQueue) {
     await getRoomRef(roomId).child("public/wheelQueue").set(queue);
     return await spinNextWheelInternal(roomId);
@@ -1692,7 +1965,6 @@ async function spinNextWheelInternal(roomId) {
   let detail = chosen.desc;
   const playerIds = getOrderedPlayerIds(pub);
 
-  // Application immédiate des effets
   if (chosen.id === "boost") {
     const newPos = clamp(p.pos + 1);
     updates[`public/players/${p.uid}/pos`] = newPos;
@@ -1818,7 +2090,6 @@ async function checkVictoryAndNextTurn(roomId) {
     return { ok: true, phase: "VICTORY", winners };
   }
 
-  // Calcul du prochain joueur actif (rotation ordinaire + bonusTurnQueue FIFO en fin de cycle)
   let nextTurnIndex = (pub.turnIndex || 0) + 1;
   let bonusQueue = [...(pub.bonusTurnQueue || [])];
   let nextActiveUid;
@@ -1826,7 +2097,7 @@ async function checkVictoryAndNextTurn(roomId) {
   if (nextTurnIndex >= playerIds.length) {
     if (bonusQueue.length > 0) {
       nextActiveUid = bonusQueue.shift();
-      nextTurnIndex = playerIds.length; // Reste en phase bonus jusqu'à vidage
+      nextTurnIndex = playerIds.length;
     } else {
       nextTurnIndex = 0;
       nextActiveUid = playerIds[0];
