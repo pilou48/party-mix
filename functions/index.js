@@ -1127,17 +1127,31 @@ async function finishMimeOrPictionary(roomId) {
 
 async function finishMemoryReveal(roomId) {
   const ref = getRoomRef(roomId);
-  const tx = await ref.child("public/currentRound/game/step").transaction((cur) => {
-    if (cur !== "REVEAL") return; // annule si déjà clôturé
+  const stepRef = ref.child("public/currentRound/game/step");
+  const tx = await stepRef.transaction((cur) => {
+    if (cur === null) return null; // Laisse Firebase relire la valeur serveur au 1er appel
+    if (cur !== "REVEAL") return;  // Annule si déjà en cours ou clôturé
     return "FINISHING";
-  });
-  if (!tx.committed) return { ok: true, alreadyFinishing: true };
+  }, undefined, false);
 
-  const room = await loadRoom(roomId);
-  const gSec = (room.secrets && room.secrets.round && room.secrets.round.game) || {};
-  const ok = Boolean(gSec.pendingSuccess);
-  const summary = gSec.pendingSummary || (ok ? "Mémoire d'éléphant !" : "Raté !");
-  return await finishSolo(roomId, ok, summary);
+  if (!tx.committed || tx.snapshot.val() !== "FINISHING") {
+    return { ok: true, alreadyFinishing: true };
+  }
+
+  try {
+    const room = await loadRoom(roomId);
+    if (!room.public || room.public.phase !== "PLAYING" || !room.public.currentRound) {
+      return { ok: true, alreadyFinished: true };
+    }
+    const gSec = (room.secrets && room.secrets.round && room.secrets.round.game) || {};
+    const ok = Boolean(gSec.pendingSuccess);
+    const summary = gSec.pendingSummary || (ok ? "Mémoire d'éléphant !" : "Raté !");
+    return await finishSolo(roomId, ok, summary);
+  } catch (err) {
+    // Remet en REVEAL pour permettre un nouvel essai si une erreur serveur survient
+    await stepRef.set("REVEAL").catch(() => {});
+    throw err;
+  }
 }
 
 async function finishSolo(roomId, success, summary) {
