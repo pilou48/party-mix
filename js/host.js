@@ -10,8 +10,8 @@ import * as cat3 from "./minigames/cat3-collectif.js?v=3";
 import * as cat4 from "./minigames/cat4-duels.js?v=2";
 
 // --- Réglages rapides plateau & roues ---
-const BOARD_SLOT0_PCT = 2.6;     // Centre vertical du barreau 0 (bas de l'échelle recadrée)
-const BOARD_SLOT20_PCT = 97.4;   // Centre vertical du barreau 20 (haut de l'échelle recadrée)
+const BOARD_SLOT0_PCT = 2.5;     // Centre vertical du barreau 1 (pos = 0)
+const BOARD_SLOT19_PCT = 97.5;   // Centre vertical du barreau 20 (pos = 19)
 const ANIM_START_DELAY_MS = 380; // Courte pause à l'ancienne case avant le glissement
 const RESULT_DISPLAY_MS = 6500;  // Temps mort résultats (sans popup sur les échelles)
 const WHEEL_DISPLAY_MS = 11000;  // Durée d'affichage de la fiche détaillée de roue
@@ -162,7 +162,8 @@ function escapeHtml(str) {
 
 function posToBottomPct(pos) {
   const clamped = Math.max(0, Math.min(20, Number(pos || 0)));
-  return BOARD_SLOT0_PCT + (clamped / 20) * (BOARD_SLOT20_PCT - BOARD_SLOT0_PCT);
+  if (clamped >= 20) return 100.5; // Sommet de l'échelle (victoire)
+  return BOARD_SLOT0_PCT + (clamped / 19) * (BOARD_SLOT19_PCT - BOARD_SLOT0_PCT);
 }
 
 function saveKnownPositions(pub) {
