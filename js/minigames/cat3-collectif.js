@@ -10,7 +10,7 @@ let lastTvRoundId = null;
 let lastRoundId = null;
 let currentRoomId = null;
 
-// Horloge serveur Firebase (partagée pour le décompte TV)
+// Horloge serveur Firebase (partagée pour les décomptes)
 let serverTimeOffset = 0;
 let offsetListenerStarted = false;
 
@@ -25,6 +25,20 @@ let localTriedWords = [];
 let localFeedback = null; // { type: "error" | "warn", text: string }
 let guessPending = false;
 let lastGuessCardKey = null;
+
+// État dédié #12 Quiz Buzzer
+let quizTvInterval = null;
+let quizMobInterval = null;
+let quizLatestTvState = null;
+let quizLatestMobState = null;
+let quizLastTvKey = null;
+let quizLastMobKey = null;
+let quizTimeoutSentKey = null;
+let quizNextSentKey = null;
+let quizRevealSoundKey = null;
+let quizBuzzPending = false;
+let quizAnswerPending = false;
+let quizMobFeedback = null;
 
 function ensureServerTimeOffset() {
   if (offsetListenerStarted) return;
@@ -53,15 +67,121 @@ function clearMimeTimer() {
   if (mimeTimerInterval) { clearInterval(mimeTimerInterval); mimeTimerInterval = null; }
 }
 
-function getTotalGuessers(pub, activeUid) {
+function clearQuizTvTimer() {
+  if (quizTvInterval) { clearInterval(quizTvInterval); quizTvInterval = null; }
+}
+
+function clearQuizMobTimer() {
+  if (quizMobInterval) { clearInterval(quizMobInterval); quizMobInterval = null; }
+}
+
+function getOrderedPlayers(pub) {
   const players = pub.players || {};
   const ids = Array.isArray(pub.turnOrder) && pub.turnOrder.length
     ? pub.turnOrder.filter(uid => players[uid])
     : Object.keys(players);
-  return ids.filter(uid => uid !== activeUid).length;
+  return ids.map(uid => players[uid]).filter(Boolean);
 }
 
-export function renderTv(container, state, { callFn }) {
+function getTotalGuessers(pub, activeUid) {
+  return getOrderedPlayers(pub).filter(p => p.uid !== activeUid).length;
+}
+
+function buildQuizScoreboardHtml(pub, cr) {
+  const g = cr.game || {};
+  const scoresMap = g.quizScores || {};
+  const players = getOrderedPlayers(pub).slice().sort((a, b) => {
+    return Number(scoresMap[b.uid] || 0) - Number(scoresMap[a.uid] || 0);
+  });
+  const maxScore = players.length ? Math.max(...players.map(p => Number(scoresMap[p.uid] || 0))) : 0;
+
+  return `<div class="quiz-scoreboard">` + players.map(p => {
+    const s = Number(scoresMap[p.uid] || 0);
+    const isLeader = maxScore > 0 && s === maxScore;
+    const isActiveTurn = p.uid === cr.activeUid;
+    const classes = ["quiz-score-pill"];
+    if (isLeader) classes.push("is-leader");
+    if (isActiveTurn) classes.push("is-active-turn");
+    return `<span class="${classes.join(" ")}">` +
+      `${isActiveTurn ? "★ " : ""}${escapeHtml(p.pseudo)} : <strong>${s} pt${s > 1 ? "s" : ""}</strong>` +
+    `</span>`;
+  }).join("") + `</div>`;
+}
+
+function ensureQuizTvTimer(callFn) {
+  if (quizTvInterval) return;
+  quizTvInterval = setInterval(() => {
+    const panel = document.getElementById("tv-quiz-panel");
+    if (!panel || !quizLatestTvState) {
+      clearQuizTvTimer();
+      return;
+    }
+    const st = quizLatestTvState;
+    const cr = st.pub && st.pub.currentRound;
+    if (!cr || cr.gameId !== 12) {
+      clearQuizTvTimer();
+      return;
+    }
+    const g = cr.game || {};
+    const nowServer = Date.now() + serverTimeOffset;
+    const timerEl = document.getElementById("tv-quiz-timer");
+
+    if (g.step === "REVEAL") {
+      const deadline = Number(g.revealDeadline || 0);
+      const remMs = deadline > 0 ? deadline - nowServer : 0;
+      if (timerEl) timerEl.textContent = `${Math.max(0, Math.ceil(remMs / 1000))} s`;
+      const nextKey = `${cr.roundId}_next_${g.questionIndex || 0}`;
+      if (deadline > 0 && remMs <= 0 && quizNextSentKey !== nextKey) {
+        quizNextSentKey = nextKey;
+        callFn("submitAction", { roomId: st.roomId, type: "NEXT_QUESTION" }).catch(() => {
+          quizNextSentKey = null;
+        });
+      }
+      return;
+    }
+
+    if (g.step === "QUESTION") {
+      const deadline = Number(g.lockedBy ? g.answerDeadline : g.questionDeadline) || 0;
+      const remMs = deadline > 0 ? deadline - nowServer : 0;
+      if (timerEl) timerEl.textContent = `${Math.max(0, Math.ceil(remMs / 1000))} s`;
+      const timeoutKey = `${cr.roundId}_to_${g.questionIndex || 0}_${g.lockedBy || "open"}_${g.wrongInfo?.at || 0}`;
+      if (deadline > 0 && remMs <= 0 && quizTimeoutSentKey !== timeoutKey) {
+        quizTimeoutSentKey = timeoutKey;
+        callFn("submitAction", { roomId: st.roomId, type: "TIMEOUT_QUESTION" }).catch(() => {
+          quizTimeoutSentKey = null;
+        });
+      }
+    }
+  }, 200);
+}
+
+function ensureQuizMobTimer() {
+  if (quizMobInterval) return;
+  quizMobInterval = setInterval(() => {
+    const wrap = document.getElementById("mob-quiz-wrap");
+    if (!wrap || !quizLatestMobState) {
+      clearQuizMobTimer();
+      return;
+    }
+    const cr = quizLatestMobState.pub && quizLatestMobState.pub.currentRound;
+    if (!cr || cr.gameId !== 12) {
+      clearQuizMobTimer();
+      return;
+    }
+    const g = cr.game || {};
+    const timerEl = document.getElementById("mob-quiz-timer");
+    if (!timerEl) return;
+    const nowServer = Date.now() + serverTimeOffset;
+    const deadline = Number(
+      g.step === "REVEAL" ? g.revealDeadline : (g.lockedBy ? g.answerDeadline : g.questionDeadline)
+    ) || 0;
+    if (deadline > 0) {
+      timerEl.textContent = `${Math.max(0, Math.ceil((deadline - nowServer) / 1000))} s`;
+    }
+  }, 200);
+}
+
+export function renderTv(container, state, { callFn, audio }) {
   const cr = state.pub.currentRound;
   const g = cr.game || {};
   const active = state.pub.players[cr.activeUid];
@@ -69,12 +189,18 @@ export function renderTv(container, state, { callFn }) {
   if (cr.roundId !== lastTvRoundId) {
     lastTvRoundId = cr.roundId;
     clearMimeTimer();
+    clearQuizTvTimer();
     mimeTimeoutSent = false;
+    quizLastTvKey = null;
+    quizTimeoutSentKey = null;
+    quizNextSentKey = null;
+    quizRevealSoundKey = null;
   }
 
   // #10 LE MIME
   if (cr.gameId === 10) {
     detachDrawing();
+    clearQuizTvTimer();
     ensureServerTimeOffset();
     const totalGuessers = getTotalGuessers(state.pub, cr.activeUid);
     const foundCount = g.foundCount || 0;
@@ -140,6 +266,7 @@ export function renderTv(container, state, { callFn }) {
 
   // #11 PICTIONARY
   clearMimeTimer();
+  clearQuizTvTimer();
   if (cr.gameId === 11) {
     if (lastDrawingRound !== cr.roundId || !document.getElementById("tv-pictionary-canvas")) {
       detachDrawing();
@@ -190,21 +317,109 @@ export function renderTv(container, state, { callFn }) {
 
   // #12 QUIZ BUZZER
   detachDrawing();
-  const lockedPlayer = g.lockedBy ? state.pub.players[g.lockedBy] : null;
-  container.innerHTML = `
-    <div class="arena-tv" style="background-image:url('assets/minigames/bg-duel-tv.webp');">
-      <div class="arena-panel">
-        <div style="color:var(--accent-2);font-weight:700;margin-bottom:8px;">#12 · QUIZ BUZZER CULTURE G</div>
-        <h1 style="font-family:var(--font-title);font-size:clamp(1.6rem,3vw,2.4rem);margin-bottom:18px;">${escapeHtml(g.question)}</h1>
-        <p style="font-size:1.3rem;color:var(--accent);margin-bottom:16px;">
-          ${lockedPlayer ? `🔔 ${escapeHtml(lockedPlayer.pseudo)} a la main et tape sa réponse (10 s) !` : "🚨 BUZZER OUVERT ! Qui sera le plus rapide ?"}
+  ensureServerTimeOffset();
+  quizLatestTvState = state;
+
+  const qIdx = Number(g.questionIndex || 0);
+  const totalQ = Number(g.totalQuestions || (getOrderedPlayers(state.pub).length + 1));
+  const step = g.step || "QUESTION";
+  const isReveal = step === "REVEAL" || step === "ADVANCING";
+  const tvKey = `${cr.roundId}_${step}_${qIdx}_${g.lockedBy || "open"}_${g.hasError ? 1 : 0}_${g.wrongInfo?.at || 0}`;
+
+  if (!document.getElementById("tv-quiz-panel")) {
+    container.innerHTML = `
+      <div class="arena-tv" style="background-image:url('assets/minigames/bg-duel-tv.webp');">
+        <div id="tv-quiz-panel" class="arena-panel" style="width:min(760px,95vw);">
+          <div style="display:flex;justify-content:center;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:6px;">
+            <span id="tv-quiz-header" style="color:var(--accent-2);font-weight:700;"></span>
+            <span id="tv-quiz-timer" class="timer-pill" style="margin:0;font-size:1.15rem;padding:4px 12px;">15 s</span>
+          </div>
+          <div id="tv-quiz-scores"></div>
+          <div id="tv-quiz-body"></div>
+        </div>
+      </div>`;
+  }
+
+  const headerEl = document.getElementById("tv-quiz-header");
+  const scoresEl = document.getElementById("tv-quiz-scores");
+  const bodyEl = document.getElementById("tv-quiz-body");
+
+  if (headerEl) headerEl.textContent = `#12 · QUIZ BUZZER — Question ${qIdx + 1} / ${totalQ}`;
+  if (scoresEl) scoresEl.innerHTML = buildQuizScoreboardHtml(state.pub, cr);
+
+  if (tvKey !== quizLastTvKey && bodyEl) {
+    quizLastTvKey = tvKey;
+
+    if (isReveal) {
+      const r = g.lastReveal || {};
+      const soundKey = `${cr.roundId}_rev_${qIdx}`;
+      if (quizRevealSoundKey !== soundKey && audio && audio.playSfx) {
+        quizRevealSoundKey = soundKey;
+        audio.playSfx(r.correct ? "win" : "fail");
+      }
+      const nextLabel = r.isLastQuestion ? "Voir les résultats ➔" : "Question suivante ➔";
+
+      bodyEl.innerHTML = `
+        <h2 style="font-family:var(--font-title);font-size:clamp(1.25rem,2.4vw,1.7rem);color:var(--text-muted);margin:6px 0 10px;">${escapeHtml(g.question)}</h2>
+        <div class="quiz-reveal-box ${r.correct ? "is-win" : "is-miss"}">
+          <div style="font-family:var(--font-title);font-size:1.25rem;color:${r.correct ? "#4ade80" : "#fda4af"};">
+            ${r.correct ? "🎉 " : "💥 "}${escapeHtml(r.message || (r.correct ? "Bonne réponse !" : "Personne n'a trouvé !"))}
+          </div>
+          <div class="quiz-reveal-answer">Réponse : ${escapeHtml(r.expectedAnswer || "")}</div>
+        </div>
+        <div style="display:flex;justify-content:center;gap:10px;flex-wrap:wrap;margin-top:12px;">
+          <button id="tv-quiz-next" class="btn btn-cyan" type="button">${nextLabel}</button>
+        </div>`;
+
+      const nextBtn = document.getElementById("tv-quiz-next");
+      if (nextBtn) {
+        nextBtn.addEventListener("click", () => {
+          const nextKey = `${cr.roundId}_next_${qIdx}`;
+          if (quizNextSentKey === nextKey) return;
+          quizNextSentKey = nextKey;
+          nextBtn.disabled = true;
+          callFn("submitAction", { roomId: state.roomId, type: "NEXT_QUESTION" }).catch(() => {
+            quizNextSentKey = null;
+            if (document.getElementById("tv-quiz-next")) nextBtn.disabled = false;
+          });
+        });
+      }
+    } else {
+      const lockedPlayer = g.lockedBy ? state.pub.players[g.lockedBy] : null;
+      const wrong = g.wrongInfo && !lockedPlayer ? g.wrongInfo : null;
+      const wrongHtml = wrong
+        ? `<div class="quiz-wrong-banner">` +
+            (wrong.byTimeout
+              ? `⏱️ ${escapeHtml(wrong.pseudo)} a dépassé le temps ! Buzzer rouvert !`
+              : `❌ ${escapeHtml(wrong.pseudo)} s'est trompé ! Buzzer rouvert (+1 pt en jeu)`) +
+          `</div>`
+        : "";
+
+      bodyEl.innerHTML = `
+        <h1 style="font-family:var(--font-title);font-size:clamp(1.5rem,3vw,2.3rem);margin:10px 0 14px;">${escapeHtml(g.question)}</h1>
+        ${wrongHtml}
+        <p style="font-size:1.25rem;color:var(--accent);margin-bottom:14px;">
+          ${lockedPlayer
+            ? `🔔 <strong>${escapeHtml(lockedPlayer.pseudo)}</strong> a la main et tape sa réponse (10 s) !`
+            : "🚨 BUZZER OUVERT ! Qui sera le plus rapide ?"}
         </p>
-        <button id="tv-quiz-end" class="btn btn-ghost" type="button">Clore la question</button>
-      </div>
-    </div>`;
-  document.getElementById("tv-quiz-end").addEventListener("click", () => {
-    callFn("advancePhase", { roomId: state.roomId });
-  });
+        <div style="display:flex;justify-content:center;gap:10px;flex-wrap:wrap;">
+          <button id="tv-quiz-end" class="btn btn-ghost" type="button">Terminer le quiz</button>
+        </div>`;
+
+      const endBtn = document.getElementById("tv-quiz-end");
+      if (endBtn) {
+        endBtn.addEventListener("click", () => {
+          endBtn.disabled = true;
+          callFn("advancePhase", { roomId: state.roomId }).catch(() => {
+            if (document.getElementById("tv-quiz-end")) endBtn.disabled = false;
+          });
+        });
+      }
+    }
+  }
+
+  ensureQuizTvTimer(callFn);
 }
 
 export function renderMobile(container, state, { callFn, audio }) {
@@ -221,10 +436,17 @@ export function renderMobile(container, state, { callFn, audio }) {
     localFeedback = null;
     guessPending = false;
     lastGuessCardKey = null;
+    clearQuizMobTimer();
+    quizLastMobKey = null;
+    quizBuzzPending = false;
+    quizAnswerPending = false;
+    quizMobFeedback = null;
+    quizRevealSoundKey = null;
   }
 
   // #10 LE MIME
   if (cr.gameId === 10) {
+    clearQuizMobTimer();
     if (isActive) {
       const word = state.priv?.secretWord || "Chargement…";
       const totalGuessers = getTotalGuessers(state.pub, cr.activeUid);
@@ -250,6 +472,7 @@ export function renderMobile(container, state, { callFn, audio }) {
   }
 
   // #11 PICTIONARY
+  clearQuizMobTimer();
   if (cr.gameId === 11) {
     if (isActive) {
       if (document.getElementById("mob-draw-canvas")) return;
@@ -307,33 +530,181 @@ export function renderMobile(container, state, { callFn, audio }) {
   }
 
   // #12 QUIZ BUZZER
-  const alreadyBuzzed = g.buzzedUids && g.buzzedUids[state.uid];
-  if (g.lockedBy === state.uid) {
-    container.innerHTML = `
-      <div class="mobile-shell card" style="text-align:center;">
-        <h2 style="font-family:var(--font-title);color:var(--accent);">🔔 Tu as la main (10 s) !</h2>
-        <input id="quiz-ans" class="input-field" placeholder="Ta réponse…" autocomplete="off" style="margin:14px 0;" />
-        <button id="btn-quiz-send" class="btn btn-success" style="width:100%;" type="button">Valider</button>
-      </div>`;
-    document.getElementById("btn-quiz-send").addEventListener("click", () => {
-      const text = document.getElementById("quiz-ans").value.trim();
-      if (!text) return;
-      callFn("submitAction", { roomId: state.roomId, type: "ANSWER", payload: { text } });
-    });
-    return;
+  ensureServerTimeOffset();
+  quizLatestMobState = state;
+
+  const qIdx = Number(g.questionIndex || 0);
+  const totalQ = Number(g.totalQuestions || (getOrderedPlayers(state.pub).length + 1));
+  const step = g.step || "QUESTION";
+  const isReveal = step === "REVEAL" || step === "ADVANCING";
+  const alreadyBuzzed = Boolean(g.buzzedUids && g.buzzedUids[state.uid]);
+  const hasHand = !isReveal && g.lockedBy === state.uid;
+  const myScore = Number((g.quizScores && g.quizScores[state.uid]) || 0);
+
+  let mode = "buzzer";
+  if (isReveal) mode = "reveal";
+  else if (hasHand) mode = "answer";
+  else if (alreadyBuzzed) mode = "buzzed";
+
+  const mobKey = `${cr.roundId}_${mode}_${qIdx}_${g.buzzerOpen ? 1 : 0}_${g.lockedBy || "none"}`;
+
+  if (mobKey !== quizLastMobKey || !document.getElementById("mob-quiz-wrap")) {
+    if (mode !== "answer") quizAnswerPending = false;
+    if (mode === "answer" && quizLastMobKey && !quizLastMobKey.includes("_answer_")) {
+      quizMobFeedback = null;
+    }
+    if (mode !== "buzzer") quizBuzzPending = false;
+    quizLastMobKey = mobKey;
+
+    const topBar =
+      `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">` +
+        `<span style="color:var(--accent-2);font-weight:700;font-size:0.85rem;">Q ${qIdx + 1}/${totalQ} · ${myScore} pt${myScore > 1 ? "s" : ""}</span>` +
+        `<span id="mob-quiz-timer" class="timer-pill" style="margin:0;font-size:0.95rem;padding:3px 10px;">-- s</span>` +
+      `</div>`;
+
+    if (mode === "reveal") {
+      const r = g.lastReveal || {};
+      const soundKey = `${cr.roundId}_mrev_${qIdx}`;
+      if (quizRevealSoundKey !== soundKey && audio && audio.playSfx) {
+        quizRevealSoundKey = soundKey;
+        if (r.winnerUid === state.uid) audio.playSfx("win");
+        else if (!r.correct) audio.playSfx("fail");
+      }
+
+      container.innerHTML = `
+        <div id="mob-quiz-wrap" class="mobile-shell card" style="text-align:center;">
+          ${topBar}
+          <div class="quiz-reveal-box ${r.correct ? "is-win" : "is-miss"}" style="margin:6px 0 10px;">
+            <div style="font-family:var(--font-title);font-size:1.1rem;color:${r.correct ? "#4ade80" : "#fda4af"};">
+              ${r.correct ? "🎉 " : "💥 "}${escapeHtml(r.message || "")}
+            </div>
+            <div class="quiz-reveal-answer" style="font-size:1.25rem;">${escapeHtml(r.expectedAnswer || "")}</div>
+          </div>
+          ${buildQuizScoreboardHtml(state.pub, cr)}
+          <p style="color:var(--text-muted);font-size:0.85rem;margin-top:4px;">${r.isLastQuestion ? "Calcul des échelons…" : "Question suivante sur la TV…"}</p>
+        </div>`;
+    } else if (mode === "answer") {
+      container.innerHTML = `
+        <div id="mob-quiz-wrap" class="mobile-shell card" style="text-align:center;">
+          ${topBar}
+          <h2 style="font-family:var(--font-title);color:var(--accent);font-size:1.25rem;">🔔 Tu as la main !</h2>
+          <p style="font-size:0.95rem;margin:6px 0 10px;">${escapeHtml(g.question)}</p>
+          <input id="quiz-ans" class="input-field" placeholder="Ta réponse…" autocomplete="off" enterkeyhint="send" />
+          <button id="btn-quiz-send" class="btn btn-success" style="width:100%;margin-top:10px;" type="button">Valider</button>
+          <div id="quiz-ans-fb" style="display:none;margin-top:8px;color:#fde047;font-size:0.88rem;font-weight:600;"></div>
+        </div>`;
+
+      const input = document.getElementById("quiz-ans");
+      const sendBtn = document.getElementById("btn-quiz-send");
+      const fbEl = document.getElementById("quiz-ans-fb");
+
+      const submitQuizAnswer = async () => {
+        if (quizAnswerPending) return;
+        const text = (input.value || "").trim();
+        if (!text) return;
+
+        quizAnswerPending = true;
+        input.disabled = true;
+        sendBtn.disabled = true;
+        sendBtn.textContent = "⏳ Vérification…";
+        if (fbEl) fbEl.style.display = "none";
+
+        try {
+          const res = await callFn("submitAction", { roomId: state.roomId, type: "ANSWER", payload: { text } });
+          if (res && res.ok && res.correct === false) {
+            showToast("Mauvaise réponse !");
+          }
+        } catch (_) {
+          if (document.getElementById("btn-quiz-send")) {
+            quizAnswerPending = false;
+            input.disabled = false;
+            sendBtn.disabled = false;
+            sendBtn.textContent = "Valider";
+            if (fbEl) {
+              fbEl.textContent = "Erreur réseau, réessaie.";
+              fbEl.style.display = "block";
+            }
+          }
+        }
+      };
+
+      sendBtn.addEventListener("click", submitQuizAnswer);
+      input.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          submitQuizAnswer();
+        }
+      });
+      setTimeout(() => { if (document.getElementById("quiz-ans")) input.focus(); }, 60);
+    } else if (mode === "buzzed") {
+      const lockedPlayer = g.lockedBy ? state.pub.players[g.lockedBy] : null;
+      container.innerHTML = `
+        <div id="mob-quiz-wrap" class="mobile-shell card" style="text-align:center;">
+          ${topBar}
+          <p style="font-size:0.98rem;margin-bottom:8px;">${escapeHtml(g.question)}</p>
+          <div class="quiz-buzzer-wrap">
+            <button class="quiz-buzzer-btn" type="button" disabled aria-label="Buzzer utilisé">
+              <img class="quiz-buzzer-img quiz-buzzer-up" src="assets/minigames/btn-quiz-up.png" alt="BUZZ" />
+              <img class="quiz-buzzer-img quiz-buzzer-down" src="assets/minigames/btn-quiz-down.png" alt="BUZZ" />
+            </button>
+            <div style="color:var(--text-muted);font-size:0.9rem;">
+              ${lockedPlayer
+                ? `🔔 ${escapeHtml(lockedPlayer.pseudo)} répond…`
+                : "Tu as déjà utilisé ton buzz sur cette question."}
+            </div>
+          </div>
+        </div>`;
+    } else {
+      const lockedPlayer = g.lockedBy ? state.pub.players[g.lockedBy] : null;
+      const canBuzz = Boolean(g.buzzerOpen && !quizBuzzPending);
+      const hintText = lockedPlayer
+        ? `🔔 ${escapeHtml(lockedPlayer.pseudo)} a la main !`
+        : "Appuie vite pour prendre la main !";
+
+      container.innerHTML = `
+        <div id="mob-quiz-wrap" class="mobile-shell card" style="text-align:center;">
+          ${topBar}
+          <p style="font-size:0.98rem;margin-bottom:8px;">${escapeHtml(g.question)}</p>
+          <div class="quiz-buzzer-wrap">
+            <button id="btn-quiz-buzz" class="quiz-buzzer-btn" type="button" ${canBuzz ? "" : "disabled"} aria-label="BUZZ !">
+              <img class="quiz-buzzer-img quiz-buzzer-up" src="assets/minigames/btn-quiz-up.png" alt="BUZZ" onerror="this.style.display='none';this.parentElement.querySelector('.quiz-buzzer-fallback').classList.remove('hidden');" />
+              <img class="quiz-buzzer-img quiz-buzzer-down" src="assets/minigames/btn-quiz-down.png" alt="BUZZ" onerror="this.style.display='none';" />
+              <span class="quiz-buzzer-fallback hidden">🚨 BUZZ !</span>
+            </button>
+            <div id="mob-quiz-hint" class="quiz-buzzer-hint">${hintText}</div>
+          </div>
+        </div>`;
+
+      const buzzBtn = document.getElementById("btn-quiz-buzz");
+      if (buzzBtn) {
+        buzzBtn.addEventListener("pointerdown", (e) => {
+          e.preventDefault();
+          if (quizBuzzPending || !g.buzzerOpen) return;
+          quizBuzzPending = true;
+          buzzBtn.classList.add("is-pressed");
+          if (audio && audio.playSfx) audio.playSfx("buzz");
+          callFn("submitAction", { roomId: state.roomId, type: "BUZZ" })
+            .then((res) => {
+              if (!res || !res.ok) {
+                quizBuzzPending = false;
+                const b = document.getElementById("btn-quiz-buzz");
+                if (b) {
+                  b.classList.remove("is-pressed");
+                  if (res && res.reason === "LOCKED") showToast("Trop tard ! Quelqu'un a buzzé avant.");
+                }
+              }
+            })
+            .catch(() => {
+              quizBuzzPending = false;
+              const b = document.getElementById("btn-quiz-buzz");
+              if (b) b.classList.remove("is-pressed");
+            });
+        });
+      }
+    }
   }
 
-  container.innerHTML = `
-    <div class="mobile-shell card" style="text-align:center;">
-      <p style="margin-bottom:10px;">${escapeHtml(g.question)}</p>
-      ${alreadyBuzzed
-        ? `<p style="color:var(--text-muted);">Tu as déjà utilisé ton buzz sur cette question.</p>`
-        : `<button id="btn-quiz-buzz" class="btn btn-danger big-buzzer" ${!g.buzzerOpen ? "disabled" : ""} type="button">🚨 BUZZ !</button>`}
-    </div>`;
-  document.getElementById("btn-quiz-buzz")?.addEventListener("pointerdown", () => {
-    audio.playSfx("buzz");
-    callFn("submitAction", { roomId: state.roomId, type: "BUZZ" });
-  });
+  ensureQuizMobTimer();
 }
 
 function updateGuessUi() {
