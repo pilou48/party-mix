@@ -2,16 +2,159 @@
  * SBEUL PARTY — Catégorie 2 : Épreuves Solo Asymétriques (#3 à #9)
  */
 
+import { db, ref, onValue, off, set, ROOMS_ROOT } from "../firebase-init.js";
+
+// --- Constantes Flappy Climb (spec v2.7) ---
+const FLAPPY_W = 360;
+const FLAPPY_H = 480;
+const FLAPPY_BIRD_X = 0.22;     // Position horizontale normalisée
+const FLAPPY_BIRD_R = 0.026;    // Rayon hitbox (légèrement permissif)
+const FLAPPY_PIPE_W = 0.14;     // Largeur obstacle normalisée
+const FLAPPY_PIPE_GAP = 0.30;   // Ouverture = 30 % de la hauteur
+const FLAPPY_PIPE_SPEED = 0.38; // Largeurs d'écran / s
+const FLAPPY_GRAVITY = 1.6;     // Hauteurs d'écran / s²
+const FLAPPY_FLAP_VY = -0.55;   // Impulsion verticale = 0.55 hauteur d'écran / s
+const FLAPPY_INTERVAL = 1.6;    // 1 obstacle toutes les 1.6 s
+const FLAPPY_TARGET = 10;       // 10 obstacles à franchir
+
 let loopId = null;
 let memTimer = null;
 let memSelected = [];
 let calcInput = "";
 let activeRoundId = null;
+let tvRoundId = null;
 let lastGustSeen = 0;
+
+// État dédié Flappy Climb
+let flappyLiveRef = null;
+let flappyCountdownTimer = null;
+let flappySabTimeout = null;
+let flappyLastSabAt = 0;
+let flappySabCooldownUntil = 0;
+let flappyImages = {};
+let flappyTvSnap = null;
+let flappyTvSnapAt = 0;
+let flappyCurrent = null; // État local joueur actif (mob)
 
 function stopLoops() {
   if (loopId) { cancelAnimationFrame(loopId); loopId = null; }
   if (memTimer) { clearTimeout(memTimer); memTimer = null; }
+  if (flappyCountdownTimer) { clearInterval(flappyCountdownTimer); flappyCountdownTimer = null; }
+  if (flappySabTimeout) { clearTimeout(flappySabTimeout); flappySabTimeout = null; }
+  if (flappyLiveRef) { off(flappyLiveRef); flappyLiveRef = null; }
+  flappyTvSnap = null;
+  flappyCurrent = null;
+}
+
+function getFlappyAssets(pawnColor) {
+  if (!flappyImages.obstacle) {
+    const img = new Image();
+    img.src = "assets/minigames/flappy-obstacle.png";
+    flappyImages.obstacle = img;
+  }
+  const key = "pawn_" + pawnColor;
+  if (!flappyImages[key]) {
+    const img = new Image();
+    img.src = "./Party%20game%20assets/Pion-" + pawnColor + ".png";
+    flappyImages[key] = img;
+  }
+  return { obstacle: flappyImages.obstacle, pawn: flappyImages[key] };
+}
+
+function drawFlappyFrame(ctx, view, pawnColor, timeNow) {
+  const W = FLAPPY_W;
+  const H = FLAPPY_H;
+  const assets = getFlappyAssets(pawnColor);
+
+  // Fond ciel nocturne / dégradé doux si l'image parente est masquée
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, "rgba(18, 28, 58, 0.85)");
+  grad.addColorStop(1, "rgba(32, 58, 96, 0.85)");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Lignes de repère discrètes
+  ctx.fillStyle = "rgba(255, 255, 255, 0.06)";
+  for (let i = 0; i < 6; i++) {
+    const sx = ((i * 90) - ((timeNow * 0.025) % 90));
+    ctx.fillRect(sx, H - 14, 48, 6);
+  }
+
+  // Obstacles
+  const pipes = view.pipes || [];
+  for (let i = 0; i < pipes.length; i++) {
+    const p = pipes[i];
+    const px = p.x * W;
+    const pw = FLAPPY_PIPE_W * W;
+    const topH = p.topH * H;
+    const botY = (p.topH + p.gap) * H;
+    const botH = H - botY;
+
+    if (assets.obstacle.complete && assets.obstacle.naturalWidth > 0) {
+      ctx.save();
+      ctx.translate(px + pw / 2, topH / 2);
+      ctx.scale(1, -1);
+      ctx.drawImage(assets.obstacle, -pw / 2, -topH / 2, pw, topH);
+      ctx.restore();
+      ctx.drawImage(assets.obstacle, px, botY, pw, botH);
+    } else {
+      ctx.fillStyle = "#f7fafc";
+      ctx.strokeStyle = "#2d3748";
+      ctx.lineWidth = 3;
+      ctx.fillRect(px, 0, pw, topH);
+      ctx.strokeRect(px, 0, pw, topH);
+      ctx.fillRect(px, botY, pw, botH);
+      ctx.strokeRect(px, botY, pw, botH);
+    }
+  }
+
+  // Personnage (Pion du joueur actif)
+  const bx = FLAPPY_BIRD_X * W;
+  const by = (view.y != null ? view.y : 0.45) * H;
+  const bSize = H * 0.088;
+  const tilt = Math.max(-0.45, Math.min(1.05, (view.vy || 0) * 1.1));
+
+  ctx.save();
+  ctx.translate(bx, by);
+  ctx.rotate(tilt);
+  if (assets.pawn.complete && assets.pawn.naturalWidth > 0) {
+    ctx.drawImage(assets.pawn, -bSize / 2, -bSize / 2, bSize, bSize);
+  } else {
+    ctx.fillStyle = "#ff9f1c";
+    ctx.strokeStyle = "#111";
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.arc(0, 0, FLAPPY_BIRD_R * H, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // Sol & plafond discrets
+  ctx.fillStyle = "rgba(255, 159, 28, 0.55)";
+  ctx.fillRect(0, 0, W, 4);
+  ctx.fillRect(0, H - 4, W, 4);
+}
+
+function triggerFlappySabotage(boxId, bannerId, sab) {
+  if (!sab || !sab.at) return;
+  if (sab.at <= flappyLastSabAt) return;
+  if (Date.now() - sab.at > 2500) return;
+  flappyLastSabAt = sab.at;
+
+  const box = document.getElementById(boxId);
+  const banner = document.getElementById(bannerId);
+  if (!box || !banner) return;
+
+  banner.textContent = "😈 SABOTAGE DE " + (sab.by || "un pote") + " !";
+  banner.classList.remove("hidden");
+  box.classList.add("flappy-sabotage-active");
+
+  if (flappySabTimeout) clearTimeout(flappySabTimeout);
+  flappySabTimeout = setTimeout(() => {
+    box.classList.remove("flappy-sabotage-active");
+    banner.classList.add("hidden");
+  }, 1000);
 }
 
 // ==========================================
@@ -22,22 +165,106 @@ export function renderTv(container, state, { callFn, audio }) {
   const g = cr.game || {};
   const active = state.pub.players[cr.activeUid];
 
-  if (cr.roundId !== activeRoundId) {
+  if (cr.roundId !== tvRoundId) {
     stopLoops();
-    activeRoundId = cr.roundId;
+    tvRoundId = cr.roundId;
+    flappyLastSabAt = 0;
   }
 
-  // #3 FLAPPY CLIMB
+  // #3 FLAPPY CLIMB — Miroir en direct 60 fps depuis /live/{roundId}
   if (cr.gameId === 3) {
-    container.innerHTML = `
-      <div class="arena-tv" style="background-image:url('assets/minigames/bg-flappy-tv.webp');">
-        <div class="arena-panel">
-          <div style="color:var(--accent-2);font-weight:700;">#3 · FLAPPY CLIMB</div>
-          <h1 style="font-family:var(--font-title);margin:10px 0;">${active?.pseudo} est en plein vol !</h1>
-          <p style="font-size:1.2rem;">Objectif : franchir <strong>10 obstacles</strong> sans crash.</p>
-          ${g.lastSabotage ? `<p style="color:var(--danger);margin-top:12px;">😈 Sabotage visuel envoyé par ${g.lastSabotage.by} !</p>` : ""}
-        </div>
-      </div>`;
+    if (document.getElementById("tv-flappy-canvas")) {
+      triggerFlappySabotage("tv-flappy-box", "tv-flappy-sab", g.lastSabotage);
+      return;
+    }
+
+    const activeName = active && active.pseudo ? active.pseudo : "Joueur";
+    const pawnColor = active && active.color ? active.color : "red";
+
+    container.innerHTML =
+      '<div class="arena-tv" style="background-image:url(\'assets/minigames/bg-flappy-tv.webp\');">' +
+        '<div class="arena-panel" style="padding:18px 22px;width:min(680px,94vw);">' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:12px;">' +
+            '<div style="text-align:left;">' +
+              '<div style="color:var(--accent-2);font-weight:700;font-size:0.9rem;">#3 · FLAPPY CLIMB</div>' +
+              '<div style="font-family:var(--font-title);font-size:1.35rem;">' + activeName + ' — Objectif : ' + FLAPPY_TARGET + ' obstacles</div>' +
+            '</div>' +
+            '<div id="tv-flappy-score" class="timer-pill" style="margin:0;font-size:2rem;">0 / ' + FLAPPY_TARGET + '</div>' +
+          '</div>' +
+          '<div id="tv-flappy-box" class="flappy-stage-box">' +
+            '<canvas id="tv-flappy-canvas" class="flappy-canvas-tv" width="' + FLAPPY_W + '" height="' + FLAPPY_H + '"></canvas>' +
+            '<div id="tv-flappy-sab" class="flappy-sab-banner hidden"></div>' +
+            '<div id="tv-flappy-overlay" class="flappy-overlay">' +
+              '<div style="font-family:var(--font-title);font-size:1.4rem;color:var(--accent);">⏳ En attente de ' + activeName + '</div>' +
+              '<p style="color:var(--text-muted);font-size:1rem;">Le joueur doit appuyer sur « PRÊT ! » sur son téléphone.</p>' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+
+    const canvas = document.getElementById("tv-flappy-canvas");
+    const ctx = canvas.getContext("2d");
+    const overlay = document.getElementById("tv-flappy-overlay");
+    const scoreEl = document.getElementById("tv-flappy-score");
+
+    flappyTvSnap = { status: "WAITING", countdown: 0, y: 0.45, vy: 0, passed: 0, pipes: [] };
+    flappyTvSnapAt = performance.now();
+
+    flappyLiveRef = ref(db, ROOMS_ROOT + "/" + state.roomId + "/live/" + cr.roundId);
+    onValue(flappyLiveRef, (snap) => {
+      if (!snap.exists()) return;
+      flappyTvSnap = snap.val();
+      flappyTvSnapAt = performance.now();
+
+      if (scoreEl) scoreEl.textContent = (flappyTvSnap.passed || 0) + " / " + FLAPPY_TARGET;
+
+      if (overlay) {
+        if (flappyTvSnap.status === "WAITING") {
+          overlay.classList.remove("hidden");
+          overlay.innerHTML =
+            '<div style="font-family:var(--font-title);font-size:1.4rem;color:var(--accent);">⏳ En attente de ' + activeName + '</div>' +
+            '<p style="color:var(--text-muted);font-size:1rem;">Le joueur doit appuyer sur « PRÊT ! » sur son téléphone.</p>';
+        } else if (flappyTvSnap.status === "COUNTDOWN") {
+          overlay.classList.remove("hidden");
+          const c = flappyTvSnap.countdown > 0 ? String(flappyTvSnap.countdown) : "GO !";
+          overlay.innerHTML = '<div class="flappy-countdown">' + c + '</div>';
+        } else if (flappyTvSnap.status === "WIN") {
+          overlay.classList.remove("hidden");
+          overlay.innerHTML = '<div class="flappy-countdown" style="color:var(--success);font-size:3rem;">🎉 ' + FLAPPY_TARGET + '/' + FLAPPY_TARGET + ' !</div>';
+        } else if (flappyTvSnap.status === "CRASH") {
+          overlay.classList.remove("hidden");
+          overlay.innerHTML = '<div class="flappy-countdown" style="color:var(--danger);font-size:3rem;">💥 CRASH !</div>';
+        } else {
+          overlay.classList.add("hidden");
+        }
+      }
+    });
+
+    const tickTv = (now) => {
+      if (!document.getElementById("tv-flappy-canvas")) return;
+      const snap = flappyTvSnap || { status: "WAITING", y: 0.45, vy: 0, pipes: [] };
+      const view = {
+        y: snap.y != null ? snap.y : 0.45,
+        vy: snap.vy || 0,
+        pipes: (snap.pipes || []).map(p => ({ x: p.x, topH: p.topH, gap: p.gap }))
+      };
+
+      if (snap.status === "WAITING" || snap.status === "COUNTDOWN") {
+        view.y = 0.45 + Math.sin(now * 0.005) * 0.025;
+        view.vy = 0;
+      } else if (snap.status === "PLAYING") {
+        // Extrapolation légère entre snapshots pour 60 fps ultra-fluide sans dérive
+        const dt = Math.min(0.10, Math.max(0, (now - flappyTvSnapAt) / 1000));
+        view.y = Math.max(0, Math.min(1, view.y + view.vy * dt + 0.5 * FLAPPY_GRAVITY * dt * dt));
+        view.vy = view.vy + FLAPPY_GRAVITY * dt;
+        view.pipes = view.pipes.map(p => ({ x: p.x - FLAPPY_PIPE_SPEED * dt, topH: p.topH, gap: p.gap }));
+      }
+
+      drawFlappyFrame(ctx, view, pawnColor, now);
+      loopId = requestAnimationFrame(tickTv);
+    };
+    loopId = requestAnimationFrame(tickTv);
+    triggerFlappySabotage("tv-flappy-box", "tv-flappy-sab", g.lastSabotage);
     return;
   }
 
@@ -45,15 +272,15 @@ export function renderTv(container, state, { callFn, audio }) {
   if (cr.gameId === 4) {
     const isOrange = g.signal === "ORANGE" && (Date.now() - (g.lastFakeAt || 0) < 350);
     const sprite = g.signal === "GO" ? "reflex-go.png" : isOrange ? "reflex-fake.png" : "reflex-idle.png";
-    container.innerHTML = `
-      <div class="arena-tv" style="background-image:url('assets/minigames/bg-arcade-tv.webp');">
-        <div class="arena-panel">
-          <div style="color:var(--accent-2);font-weight:700;">#4 · RÉFLEXE ÉCLAIR</div>
-          <h2 style="font-family:var(--font-title);margin:8px 0;">${active?.pseudo} : appuie UNIQUEMENT AU VERT !</h2>
-          <img src="assets/minigames/${sprite}" style="width:220px;margin:14px auto;display:block;" />
-          <p style="color:var(--text-muted);">Attention aux faux flashs orange du Piégeur…</p>
-        </div>
-      </div>`;
+    container.innerHTML =
+      '<div class="arena-tv" style="background-image:url(\'assets/minigames/bg-arcade-tv.webp\');">' +
+        '<div class="arena-panel">' +
+          '<div style="color:var(--accent-2);font-weight:700;">#4 · RÉFLEXE ÉCLAIR</div>' +
+          '<h2 style="font-family:var(--font-title);margin:8px 0;">' + (active ? active.pseudo : "") + ' : appuie UNIQUEMENT AU VERT !</h2>' +
+          '<img src="assets/minigames/' + sprite + '" style="width:220px;margin:14px auto;display:block;" />' +
+          '<p style="color:var(--text-muted);">Attention aux faux flashs orange du Piégeur…</p>' +
+        '</div>' +
+      '</div>';
     return;
   }
 
@@ -65,25 +292,28 @@ export function renderTv(container, state, { callFn, audio }) {
         callFn("submitAction", { roomId: state.roomId, type: "HIDE_CARDS" }).catch(() => {});
       }, 12000);
     }
-    container.innerHTML = `
-      <div class="arena-tv" style="background-image:url('assets/minigames/bg-arcade-tv.webp');">
-        <div class="arena-panel">
-          <div style="color:var(--accent-2);font-weight:700;">#5 · MÉMOIRE 9 CARTES</div>
-          <h2 style="font-family:var(--font-title);margin:6px 0;">
-            ${showCards ? `🧠 ${active?.pseudo}, mémorise la grille (12 s) !` : `🎯 Retrouve les 2 cartes cibles sur ton téléphone !`}
-          </h2>
-          ${!showCards && g.targets ? `
-            <div style="display:flex;justify-content:center;gap:16px;margin:10px 0;">
-              ${g.targets.map(n => `<img src="assets/minigames/card-0${n}.png" style="width:72px;border-radius:10px;border:3px solid var(--accent);" />`).join("")}
-            </div>` : ""}
-          <div class="grid-3x3">
-            ${Array.from({ length: 9 }, (_, i) => {
-              const src = showCards ? `assets/minigames/card-0${g.cards[i]}.png` : `assets/minigames/card-back.png`;
-              return `<div class="mem-card"><img src="${src}" /></div>`;
-            }).join("")}
-          </div>
-        </div>
-      </div>`;
+    const targetsHtml = (!showCards && g.targets)
+      ? '<div style="display:flex;justify-content:center;gap:16px;margin:10px 0;">' +
+          g.targets.map(n => '<img src="assets/minigames/card-0' + n + '.png" style="width:72px;border-radius:10px;border:3px solid var(--accent);" />').join("") +
+        '</div>'
+      : "";
+
+    const gridHtml = Array.from({ length: 9 }, (_, i) => {
+      const src = showCards ? "assets/minigames/card-0" + g.cards[i] + ".png" : "assets/minigames/card-back.png";
+      return '<div class="mem-card"><img src="' + src + '" /></div>';
+    }).join("");
+
+    container.innerHTML =
+      '<div class="arena-tv" style="background-image:url(\'assets/minigames/bg-arcade-tv.webp\');">' +
+        '<div class="arena-panel">' +
+          '<div style="color:var(--accent-2);font-weight:700;">#5 · MÉMOIRE 9 CARTES</div>' +
+          '<h2 style="font-family:var(--font-title);margin:6px 0;">' +
+            (showCards ? "🧠 " + (active ? active.pseudo : "") + ", mémorise la grille (12 s) !" : "🎯 Retrouve les 2 cartes cibles sur ton téléphone !") +
+          '</h2>' +
+          targetsHtml +
+          '<div class="grid-3x3">' + gridHtml + '</div>' +
+        '</div>' +
+      '</div>';
     return;
   }
 
@@ -91,15 +321,17 @@ export function renderTv(container, state, { callFn, audio }) {
   if (cr.gameId === 6) {
     const isJammed = Date.now() - (g.lastJamAt || 0) < 1200;
     if (isJammed) audio.playSfx("jam");
-    container.innerHTML = `
-      <div class="arena-tv" style="background-image:url('assets/minigames/bg-arcade-tv.webp');">
-        <div class="arena-panel">
-          <div style="color:var(--accent-2);font-weight:700;">#6 · LE CHRONO AVEUGLE</div>
-          <h2 style="font-family:var(--font-title);margin:8px 0;">${active?.pseudo} : stoppe à 10.00 s !</h2>
-          <div id="tv-blind-chrono" class="timer-pill" style="font-size:4.2rem;margin:20px 0;">0.00 s</div>
-          ${isJammed ? `<p style="color:var(--danger);font-weight:800;">⚡ BROUILLAGE PAR ${g.lastJammer} : ${g.fakeTime} s !!</p>` : `<p style="color:var(--text-muted);">Le chrono disparaît après 3.00 s…</p>`}
-        </div>
-      </div>`;
+    container.innerHTML =
+      '<div class="arena-tv" style="background-image:url(\'assets/minigames/bg-arcade-tv.webp\');">' +
+        '<div class="arena-panel">' +
+          '<div style="color:var(--accent-2);font-weight:700;">#6 · LE CHRONO AVEUGLE</div>' +
+          '<h2 style="font-family:var(--font-title);margin:8px 0;">' + (active ? active.pseudo : "") + ' : stoppe à 10.00 s !</h2>' +
+          '<div id="tv-blind-chrono" class="timer-pill" style="font-size:4.2rem;margin:20px 0;">0.00 s</div>' +
+          (isJammed
+            ? '<p style="color:var(--danger);font-weight:800;">⚡ BROUILLAGE PAR ' + g.lastJammer + ' : ' + g.fakeTime + ' s !!</p>'
+            : '<p style="color:var(--text-muted);">Le chrono disparaît après 3.00 s…</p>') +
+        '</div>' +
+      '</div>';
 
     const el = document.getElementById("tv-blind-chrono");
     const startedAt = g.startedAt || Date.now();
@@ -110,7 +342,7 @@ export function renderTv(container, state, { callFn, audio }) {
         callFn("advancePhase", { roomId: state.roomId }).catch(() => {});
         return;
       }
-      el.textContent = elapsed <= 3.0 ? `${elapsed.toFixed(2)} s` : "??.?? s";
+      el.textContent = elapsed <= 3.0 ? elapsed.toFixed(2) + " s" : "??.?? s";
       loopId = requestAnimationFrame(tick);
     };
     loopId = requestAnimationFrame(tick);
@@ -119,45 +351,45 @@ export function renderTv(container, state, { callFn, audio }) {
 
   // #7 PIÈGE DES COULEURS (STROOP)
   if (cr.gameId === 7) {
-    const item = g.items?.[g.index || 0];
+    const item = g.items ? g.items[g.index || 0] : null;
     const blurred = Date.now() < (g.waveUntil || 0);
-    container.innerHTML = `
-      <div class="arena-tv" style="background-image:url('assets/minigames/bg-arcade-tv.webp');">
-        <div class="arena-panel">
-          <div style="color:var(--accent-2);font-weight:700;">#7 · PIÈGE DES COULEURS (${(g.index || 0) + 1}/5)</div>
-          <p style="margin-top:6px;">${active?.pseudo} : donne la <strong>COULEUR DE L'ENCRE</strong> !</p>
-          <div class="stroop-word ${blurred ? "wave-blur" : ""}" style="color:${item?.inkHex || "#fff"};">
-            ${item?.word || ""}
-          </div>
-        </div>
-      </div>`;
+    container.innerHTML =
+      '<div class="arena-tv" style="background-image:url(\'assets/minigames/bg-arcade-tv.webp\');">' +
+        '<div class="arena-panel">' +
+          '<div style="color:var(--accent-2);font-weight:700;">#7 · PIÈGE DES COULEURS (' + ((g.index || 0) + 1) + '/5)</div>' +
+          '<p style="margin-top:6px;">' + (active ? active.pseudo : "") + ' : donne la <strong>COULEUR DE L\'ENCRE</strong> !</p>' +
+          '<div class="stroop-word ' + (blurred ? "wave-blur" : "") + '" style="color:' + (item ? item.inkHex : "#fff") + ';">' +
+            (item ? item.word : "") +
+          '</div>' +
+        '</div>' +
+      '</div>';
     return;
   }
 
   // #8 CALCUL EXPRESS
   if (cr.gameId === 8) {
-    const op = g.ops?.[g.index || 0];
-    container.innerHTML = `
-      <div class="arena-tv" style="background-image:url('assets/minigames/bg-arcade-tv.webp');">
-        <div class="arena-panel">
-          <div style="color:var(--accent-2);font-weight:700;">#8 · CALCUL EXPRESS (${(g.index || 0) + 1}/5)</div>
-          <h1 style="font-family:var(--font-title);font-size:4rem;margin:20px 0;color:var(--accent);">${op?.expr || ""} = ?</h1>
-          <p style="color:var(--text-muted);">15 secondes max · 1 erreur = fin de l'essai !</p>
-        </div>
-      </div>`;
+    const op = g.ops ? g.ops[g.index || 0] : null;
+    container.innerHTML =
+      '<div class="arena-tv" style="background-image:url(\'assets/minigames/bg-arcade-tv.webp\');">' +
+        '<div class="arena-panel">' +
+          '<div style="color:var(--accent-2);font-weight:700;">#8 · CALCUL EXPRESS (' + ((g.index || 0) + 1) + '/5)</div>' +
+          '<h1 style="font-family:var(--font-title);font-size:4rem;margin:20px 0;color:var(--accent);">' + (op ? op.expr : "") + ' = ?</h1>' +
+          '<p style="color:var(--text-muted);">15 secondes max · 1 erreur = fin de l\'essai !</p>' +
+        '</div>' +
+      '</div>';
     return;
   }
 
   // #9 LE FUNAMBULE
   if (cr.gameId === 9) {
-    container.innerHTML = `
-      <div class="arena-tv" style="background-image:url('assets/minigames/bg-funambule-tv.webp');">
-        <div class="arena-panel">
-          <div style="color:var(--accent-2);font-weight:700;">#9 · LE FUNAMBULE</div>
-          <h1 style="font-family:var(--font-title);margin:10px 0;">${active?.pseudo} tient l'équilibre (12 s) !</h1>
-          <p style="font-size:1.15rem;">Rafales restantes aux saboteurs : <strong>${g.gustsLeft ?? 4}</strong></p>
-        </div>
-      </div>`;
+    container.innerHTML =
+      '<div class="arena-tv" style="background-image:url(\'assets/minigames/bg-funambule-tv.webp\');">' +
+        '<div class="arena-panel">' +
+          '<div style="color:var(--accent-2);font-weight:700;">#9 · LE FUNAMBULE</div>' +
+          '<h1 style="font-family:var(--font-title);margin:10px 0;">' + (active ? active.pseudo : "") + ' tient l\'équilibre (12 s) !</h1>' +
+          '<p style="font-size:1.15rem;">Rafales restantes aux saboteurs : <strong>' + (g.gustsLeft != null ? g.gustsLeft : 4) + '</strong></p>' +
+        '</div>' +
+      '</div>';
   }
 }
 
@@ -169,6 +401,7 @@ export function renderMobile(container, state, { callFn, audio }) {
   const g = cr.game || {};
   const isActive = state.uid === cr.activeUid;
   const role = cr.roles[state.uid];
+  const activePlayer = state.pub.players[cr.activeUid];
 
   if (cr.roundId !== activeRoundId) {
     stopLoops();
@@ -176,107 +409,266 @@ export function renderMobile(container, state, { callFn, audio }) {
     memSelected = [];
     calcInput = "";
     lastGustSeen = 0;
+    flappyLastSabAt = 0;
+    flappySabCooldownUntil = 0;
   }
 
   // --- #3 FLAPPY CLIMB ---
   if (cr.gameId === 3) {
+    // Saboteurs / parieurs
     if (!isActive) {
-      container.innerHTML = `
-        <div class="mobile-shell card" style="text-align:center;">
-          <h2 style="font-family:var(--font-title);">😈 Sabotage visuel !</h2>
-          <p style="color:var(--text-muted);margin:8px 0 16px;">Déconcentre ${state.pub.players[cr.activeUid]?.pseudo} !</p>
-          <button id="btn-flappy-sab" class="btn btn-danger">🧻 Lancer du PQ !</button>
-        </div>`;
-      document.getElementById("btn-flappy-sab").addEventListener("click", () => {
+      if (document.getElementById("btn-flappy-sab")) return;
+      const activeName = activePlayer && activePlayer.pseudo ? activePlayer.pseudo : "le joueur";
+      container.innerHTML =
+        '<div class="mobile-shell card" style="text-align:center;">' +
+          '<h2 style="font-family:var(--font-title);color:var(--accent);">😈 Sabotage visuel</h2>' +
+          '<p id="flappy-sab-status" style="color:var(--text-muted);margin:8px 0 16px;">En attente que ' + activeName + ' appuie sur PRÊT…</p>' +
+          '<button id="btn-flappy-sab" class="btn btn-danger" style="width:100%;" disabled>🧻 Lancer du PQ ! (1 s)</button>' +
+          '<p style="color:var(--text-muted);font-size:0.8rem;margin-top:10px;">Effet purement visuel (ne modifie pas la physique).</p>' +
+        '</div>';
+
+      const sabBtn = document.getElementById("btn-flappy-sab");
+      const sabStatus = document.getElementById("flappy-sab-status");
+
+      flappyLiveRef = ref(db, ROOMS_ROOT + "/" + state.roomId + "/live/" + cr.roundId);
+      onValue(flappyLiveRef, (snap) => {
+        const s = snap.exists() ? snap.val() : null;
+        if (!sabBtn || !sabStatus) return;
+        if (s && s.status === "PLAYING") {
+          sabStatus.textContent = "Déconcentre " + activeName + " ! (" + (s.passed || 0) + "/" + FLAPPY_TARGET + ")";
+          if (Date.now() >= flappySabCooldownUntil) sabBtn.disabled = false;
+        } else if (s && s.status === "COUNTDOWN") {
+          sabStatus.textContent = "Départ imminent…";
+          sabBtn.disabled = true;
+        } else if (s && (s.status === "WIN" || s.status === "CRASH")) {
+          sabStatus.textContent = s.status === "WIN" ? "🎉 Réussi !" : "💥 Crash !";
+          sabBtn.disabled = true;
+        } else {
+          sabStatus.textContent = "En attente que " + activeName + " appuie sur PRÊT…";
+          sabBtn.disabled = true;
+        }
+      });
+
+      sabBtn.addEventListener("click", () => {
+        if (Date.now() < flappySabCooldownUntil) return;
+        flappySabCooldownUntil = Date.now() + 1500;
+        sabBtn.disabled = true;
         audio.playSfx("click");
-        callFn("submitAction", { roomId: state.roomId, type: "SABOTAGE" });
+        callFn("submitAction", { roomId: state.roomId, type: "SABOTAGE" }).catch(() => {});
+        setTimeout(() => {
+          if (document.getElementById("btn-flappy-sab")) sabBtn.disabled = false;
+        }, 1500);
       });
       return;
     }
 
-    // Joueur actif : mini-jeu canvas 60fps
-    if (document.getElementById("flappy-canvas")) return; // Ne pas recréer le canvas en cours de jeu
-    container.innerHTML = `
-      <div class="mobile-shell card" style="text-align:center;">
-        <div style="display:flex;justify-content:space-between;margin-bottom:8px;">
-          <strong>Flappy Climb</strong>
-          <strong id="flappy-score" style="color:var(--accent);">0 / 10</strong>
-        </div>
-        <canvas id="flappy-canvas" class="game-canvas" width="320" height="400"></canvas>
-        <p style="color:var(--text-muted);font-size:0.85rem;margin-top:8px;">Tape sur l'écran pour voler !</p>
-      </div>`;
+    // Joueur actif : ne pas recréer le canvas lors des updates RTDB (ex. sabotage)
+    if (document.getElementById("flappy-canvas")) {
+      triggerFlappySabotage("mob-flappy-box", "mob-flappy-sab", g.lastSabotage);
+      return;
+    }
+
+    const pawnColor = activePlayer && activePlayer.color ? activePlayer.color : "red";
+
+    container.innerHTML =
+      '<div class="mobile-shell" style="align-items:center;padding-top:8px;">' +
+        '<div style="width:min(100%,340px);display:flex;justify-content:space-between;align-items:center;">' +
+          '<strong style="font-family:var(--font-title);">Flappy Climb</strong>' +
+          '<strong id="flappy-score" style="color:var(--accent);font-family:var(--font-title);font-size:1.25rem;">0 / ' + FLAPPY_TARGET + '</strong>' +
+        '</div>' +
+        '<div id="mob-flappy-box" class="flappy-stage-box">' +
+          '<canvas id="flappy-canvas" class="flappy-canvas-mob" width="' + FLAPPY_W + '" height="' + FLAPPY_H + '"></canvas>' +
+          '<div id="mob-flappy-sab" class="flappy-sab-banner hidden"></div>' +
+          '<div id="mob-flappy-overlay" class="flappy-overlay">' +
+            '<h2 style="font-family:var(--font-title);color:var(--accent);font-size:1.6rem;">Prêt à décoller ?</h2>' +
+            '<p style="font-size:0.95rem;color:var(--text);">Franchis <strong>' + FLAPPY_TARGET + ' obstacles</strong>.<br/>Victoire : <strong style="color:var(--success);">+2</strong> · Échec : <strong>0</strong></p>' +
+            '<button id="btn-flappy-ready" class="btn btn-success" style="font-size:1.3rem;padding:16px 34px;">🚀 PRÊT !</button>' +
+          '</div>' +
+        '</div>' +
+        '<button id="btn-flappy-tap" class="flappy-tap-btn hidden" type="button">' +
+          '<img src="assets/minigames/btn-flappy-tap.png" alt="TAP" onerror="this.outerHTML=\'<span class=&quot;btn&quot; style=&quot;width:100%;&quot;>⬆️ TAP !</span>\'" />' +
+        '</button>' +
+      '</div>';
 
     const canvas = document.getElementById("flappy-canvas");
     const ctx = canvas.getContext("2d");
-    const H = canvas.height, W = canvas.width;
-    let y = H * 0.45, vy = 0, passed = 0, ended = false;
-    const gravity = 1.6 * H;
-    const flap = -0.55 * H;
-    let pipes = [];
-    let spawnTimer = 0;
-    let lastTime = performance.now();
+    const overlay = document.getElementById("mob-flappy-overlay");
+    const readyBtn = document.getElementById("btn-flappy-ready");
+    const tapBtn = document.getElementById("btn-flappy-tap");
+    const scoreEl = document.getElementById("flappy-score");
+    const liveRef = ref(db, ROOMS_ROOT + "/" + state.roomId + "/live/" + cr.roundId);
 
-    const doFlap = (e) => { e.preventDefault(); vy = flap; audio.playSfx("click"); };
+    flappyCurrent = {
+      status: "WAITING",
+      countdown: 0,
+      y: 0.45,
+      vy: 0,
+      pipes: [],
+      passed: 0,
+      spawnTimer: 1.0,
+      lastSyncAt: 0,
+      lastTime: performance.now(),
+      ended: false
+    };
+
+    const pushLive = (force) => {
+      const now = performance.now();
+      if (!force && now - flappyCurrent.lastSyncAt < 65) return;
+      flappyCurrent.lastSyncAt = now;
+      set(liveRef, {
+        status: flappyCurrent.status,
+        countdown: flappyCurrent.countdown,
+        y: Number(flappyCurrent.y.toFixed(4)),
+        vy: Number(flappyCurrent.vy.toFixed(4)),
+        passed: flappyCurrent.passed,
+        pipes: flappyCurrent.pipes.map(p => ({
+          x: Number(p.x.toFixed(4)),
+          topH: Number(p.topH.toFixed(4)),
+          gap: p.gap
+        })),
+        ts: Date.now()
+      }).catch(() => {});
+    };
+
+    // Publication immédiate de l'état WAITING pour la TV
+    pushLive(true);
+
+    const doFlap = (e) => {
+      if (e) e.preventDefault();
+      if (!flappyCurrent || flappyCurrent.status !== "PLAYING" || flappyCurrent.ended) return;
+      flappyCurrent.vy = FLAPPY_FLAP_VY;
+      audio.playSfx("click");
+      pushLive(true);
+    };
+
     canvas.addEventListener("pointerdown", doFlap);
+    tapBtn.addEventListener("pointerdown", doFlap);
 
-    const step = (now) => {
-      if (ended || !document.getElementById("flappy-canvas")) return;
-      const dt = Math.min(0.05, (now - lastTime) / 1000);
-      lastTime = now;
+    const finishGame = (success) => {
+      if (!flappyCurrent || flappyCurrent.ended) return;
+      flappyCurrent.ended = true;
+      flappyCurrent.status = success ? "WIN" : "CRASH";
+      tapBtn.classList.add("hidden");
+      overlay.classList.remove("hidden");
+      overlay.innerHTML = success
+        ? '<div class="flappy-countdown" style="color:var(--success);font-size:2.6rem;">🎉 VICTOIRE !</div><p>+2 échelons !</p>'
+        : '<div class="flappy-countdown" style="color:var(--danger);font-size:2.6rem;">💥 CRASH !</div><p>0 échelon</p>';
+      audio.playSfx(success ? "win" : "fail");
+      pushLive(true);
+      callFn("submitAction", { roomId: state.roomId, type: "FINISH", payload: { success } });
+    };
 
-      vy += gravity * dt;
-      y += vy * dt;
-      spawnTimer += dt;
-      if (spawnTimer >= 1.6) {
-        spawnTimer = 0;
-        const gap = H * 0.30;
-        const topH = 40 + Math.random() * (H - gap - 80);
-        pipes.push({ x: W, topH, gap, scored: false });
-      }
+    readyBtn.addEventListener("click", () => {
+      if (!flappyCurrent || flappyCurrent.status !== "WAITING") return;
+      audio.unlock();
+      audio.playSfx("tick");
+      flappyCurrent.status = "COUNTDOWN";
+      flappyCurrent.countdown = 3;
+      overlay.innerHTML = '<div class="flappy-countdown">3</div>';
+      pushLive(true);
 
-      ctx.fillStyle = "#16213e";
-      ctx.fillRect(0, 0, W, H);
-
-      // Obstacles
-      ctx.fillStyle = "#f7fafc";
-      for (const p of pipes) {
-        p.x -= 130 * dt;
-        ctx.fillRect(p.x, 0, 44, p.topH);
-        ctx.fillRect(p.x, p.topH + p.gap, 44, H - (p.topH + p.gap));
-
-        if (!p.scored && p.x + 44 < 70) {
-          p.scored = true;
-          passed++;
-          const sEl = document.getElementById("flappy-score");
-          if (sEl) sEl.textContent = `${passed} / 10`;
-          if (passed >= 10) {
-            ended = true;
-            audio.playSfx("win");
-            callFn("submitAction", { roomId: state.roomId, type: "FINISH", payload: { success: true } });
-            return;
-          }
-        }
-        // Collision
-        if (70 + 14 > p.x && 70 - 14 < p.x + 44 && (y - 14 < p.topH || y + 14 > p.topH + p.gap)) {
-          ended = true;
-          audio.playSfx("fail");
-          callFn("submitAction", { roomId: state.roomId, type: "FINISH", payload: { success: false } });
+      let c = 3;
+      flappyCountdownTimer = setInterval(() => {
+        if (!document.getElementById("flappy-canvas") || !flappyCurrent) {
+          clearInterval(flappyCountdownTimer);
+          flappyCountdownTimer = null;
           return;
         }
-      }
+        c -= 1;
+        if (c > 0) {
+          flappyCurrent.countdown = c;
+          audio.playSfx("tick");
+          overlay.innerHTML = '<div class="flappy-countdown">' + c + '</div>';
+          pushLive(true);
+        } else if (c === 0) {
+          flappyCurrent.countdown = 0;
+          audio.playSfx("buzz");
+          overlay.innerHTML = '<div class="flappy-countdown" style="color:var(--success);">GO !</div>';
+          pushLive(true);
+          // Décollage immédiat avec une légère impulsion pour éviter une chute sèche
+          setTimeout(() => {
+            if (!flappyCurrent || flappyCurrent.ended) return;
+            overlay.classList.add("hidden");
+            tapBtn.classList.remove("hidden");
+            flappyCurrent.status = "PLAYING";
+            flappyCurrent.vy = -0.22;
+            flappyCurrent.lastTime = performance.now();
+            pushLive(true);
+          }, 300);
+          clearInterval(flappyCountdownTimer);
+          flappyCountdownTimer = null;
+        }
+      }, 900);
+    });
 
-      // Pion joueur
-      ctx.fillStyle = "#ff9f1c";
-      ctx.beginPath();
-      ctx.arc(70, y, 14, 0, Math.PI * 2);
-      ctx.fill();
+    const step = (now) => {
+      if (!document.getElementById("flappy-canvas") || !flappyCurrent) return;
+      const dt = Math.min(0.05, Math.max(0, (now - flappyCurrent.lastTime) / 1000));
+      flappyCurrent.lastTime = now;
 
-      if (y < 0 || y > H) {
-        ended = true;
-        audio.playSfx("fail");
-        callFn("submitAction", { roomId: state.roomId, type: "FINISH", payload: { success: false } });
+      if (flappyCurrent.status === "WAITING" || flappyCurrent.status === "COUNTDOWN") {
+        flappyCurrent.y = 0.45 + Math.sin(now * 0.005) * 0.025;
+        flappyCurrent.vy = 0;
+        drawFlappyFrame(ctx, flappyCurrent, pawnColor, now);
+        loopId = requestAnimationFrame(step);
         return;
       }
+
+      if (flappyCurrent.status === "PLAYING" && !flappyCurrent.ended) {
+        flappyCurrent.vy += FLAPPY_GRAVITY * dt;
+        flappyCurrent.y += flappyCurrent.vy * dt;
+        flappyCurrent.spawnTimer += dt;
+
+        let changed = false;
+        if (flappyCurrent.spawnTimer >= FLAPPY_INTERVAL) {
+          flappyCurrent.spawnTimer = 0;
+          const minTop = 0.14;
+          const maxTop = 1 - FLAPPY_PIPE_GAP - 0.14;
+          const topH = minTop + Math.random() * (maxTop - minTop);
+          flappyCurrent.pipes.push({ x: 1.06, topH, gap: FLAPPY_PIPE_GAP, scored: false });
+          changed = true;
+        }
+
+        for (let i = flappyCurrent.pipes.length - 1; i >= 0; i--) {
+          const p = flappyCurrent.pipes[i];
+          p.x -= FLAPPY_PIPE_SPEED * dt;
+
+          if (!p.scored && p.x + FLAPPY_PIPE_W < FLAPPY_BIRD_X) {
+            p.scored = true;
+            flappyCurrent.passed += 1;
+            changed = true;
+            if (scoreEl) scoreEl.textContent = flappyCurrent.passed + " / " + FLAPPY_TARGET;
+            if (flappyCurrent.passed >= FLAPPY_TARGET) {
+              drawFlappyFrame(ctx, flappyCurrent, pawnColor, now);
+              finishGame(true);
+              return;
+            }
+          }
+
+          // Collision obstacle (coordonnées normalisées)
+          const hitX = (FLAPPY_BIRD_X + FLAPPY_BIRD_R * 0.7 > p.x) && (FLAPPY_BIRD_X - FLAPPY_BIRD_R * 0.7 < p.x + FLAPPY_PIPE_W);
+          const hitY = (flappyCurrent.y - FLAPPY_BIRD_R < p.topH) || (flappyCurrent.y + FLAPPY_BIRD_R > p.topH + p.gap);
+          if (hitX && hitY) {
+            drawFlappyFrame(ctx, flappyCurrent, pawnColor, now);
+            finishGame(false);
+            return;
+          }
+
+          if (p.x + FLAPPY_PIPE_W < -0.1) {
+            flappyCurrent.pipes.splice(i, 1);
+          }
+        }
+
+        if (flappyCurrent.y - FLAPPY_BIRD_R < 0 || flappyCurrent.y + FLAPPY_BIRD_R > 1) {
+          drawFlappyFrame(ctx, flappyCurrent, pawnColor, now);
+          finishGame(false);
+          return;
+        }
+
+        drawFlappyFrame(ctx, flappyCurrent, pawnColor, now);
+        pushLive(changed);
+      }
+
       loopId = requestAnimationFrame(step);
     };
     loopId = requestAnimationFrame(step);
@@ -286,28 +678,28 @@ export function renderMobile(container, state, { callFn, audio }) {
   // --- #4 RÉFLEXE ÉCLAIR ---
   if (cr.gameId === 4) {
     if (isActive) {
-      container.innerHTML = `
-        <div class="mobile-shell card" style="text-align:center;">
-          <h2 style="font-family:var(--font-title);">Appuie dès que la TV est VERTE !</h2>
-          <button id="btn-reflex-buzz" class="btn btn-success big-buzzer">⚡ BUZZ</button>
-        </div>`;
+      container.innerHTML =
+        '<div class="mobile-shell card" style="text-align:center;">' +
+          '<h2 style="font-family:var(--font-title);">Appuie dès que la TV est VERTE !</h2>' +
+          '<button id="btn-reflex-buzz" class="btn btn-success big-buzzer">⚡ BUZZ</button>' +
+        '</div>';
       document.getElementById("btn-reflex-buzz").addEventListener("pointerdown", () => {
         audio.playSfx("buzz");
         callFn("submitAction", { roomId: state.roomId, type: "BUZZ" });
       });
     } else if (role === "trapper") {
-      container.innerHTML = `
-        <div class="mobile-shell card" style="text-align:center;">
-          <h2 style="font-family:var(--font-title);color:var(--accent);">😈 Tu es le Piégeur !</h2>
-          <p style="color:var(--text-muted);margin:8px 0;">Envoie des faux flashs orange (cooldown 1 s) !</p>
-          <button id="btn-reflex-trap" class="btn btn-danger big-buzzer">🟠 FAUX FLASH</button>
-        </div>`;
+      container.innerHTML =
+        '<div class="mobile-shell card" style="text-align:center;">' +
+          '<h2 style="font-family:var(--font-title);color:var(--accent);">😈 Tu es le Piégeur !</h2>' +
+          '<p style="color:var(--text-muted);margin:8px 0;">Envoie des faux flashs orange (cooldown 1 s) !</p>' +
+          '<button id="btn-reflex-trap" class="btn btn-danger big-buzzer">🟠 FAUX FLASH</button>' +
+        '</div>';
       document.getElementById("btn-reflex-trap").addEventListener("pointerdown", () => {
         audio.playSfx("flash");
         callFn("submitAction", { roomId: state.roomId, type: "FAKE_FLASH" });
       });
     } else {
-      container.innerHTML = `<div class="mobile-shell card" style="text-align:center;">👀 Regarde le duel de nerfs sur la TV !</div>`;
+      container.innerHTML = '<div class="mobile-shell card" style="text-align:center;">👀 Regarde le duel de nerfs sur la TV !</div>';
     }
     return;
   }
@@ -315,55 +707,58 @@ export function renderMobile(container, state, { callFn, audio }) {
   // --- #5 MÉMOIRE 9 CARTES ---
   if (cr.gameId === 5) {
     if (!isActive) {
-      container.innerHTML = `<div class="mobile-shell card" style="text-align:center;">🧠 Regarde ${state.pub.players[cr.activeUid]?.pseudo} tester sa mémoire sur la TV !</div>`;
+      container.innerHTML = '<div class="mobile-shell card" style="text-align:center;">🧠 Regarde ' + (activePlayer ? activePlayer.pseudo : "") + ' tester sa mémoire sur la TV !</div>';
       return;
     }
     if (g.step === "MEMORIZE") {
-      container.innerHTML = `<div class="mobile-shell card" style="text-align:center;">👀 Regarde bien la grille sur la TV (12 s) !</div>`;
+      container.innerHTML = '<div class="mobile-shell card" style="text-align:center;">👀 Regarde bien la grille sur la TV (12 s) !</div>';
       return;
     }
-    container.innerHTML = `
-      <div class="mobile-shell card" style="text-align:center;">
-        <h2 style="font-family:var(--font-title);color:var(--accent);">Sélectionne les 2 cartes cibles</h2>
-        <div class="grid-3x3">
-          ${Array.from({ length: 9 }, (_, i) => `
-            <div class="mem-card ${memSelected.includes(i) ? "selected" : ""}" data-idx="${i}">
-              <img src="assets/minigames/card-back.png" />
-            </div>`).join("")}
-        </div>
-        <button id="btn-mem-val" class="btn btn-success" style="width:100%;" ${memSelected.length !== 2 ? "disabled" : ""}>✅ Valider</button>
-      </div>`;
+    const gridHtml = Array.from({ length: 9 }, (_, i) =>
+      '<div class="mem-card ' + (memSelected.includes(i) ? "selected" : "") + '" data-idx="' + i + '">' +
+        '<img src="assets/minigames/card-back.png" />' +
+      '</div>'
+    ).join("");
+    container.innerHTML =
+      '<div class="mobile-shell card" style="text-align:center;">' +
+        '<h2 style="font-family:var(--font-title);color:var(--accent);">Sélectionne les 2 cartes cibles</h2>' +
+        '<div class="grid-3x3">' + gridHtml + '</div>' +
+        '<button id="btn-mem-val" class="btn btn-success" style="width:100%;" ' + (memSelected.length !== 2 ? "disabled" : "") + '>✅ Valider</button>' +
+      '</div>';
     container.querySelectorAll(".mem-card").forEach(el => el.addEventListener("click", () => {
       const idx = Number(el.dataset.idx);
       if (memSelected.includes(idx)) memSelected = memSelected.filter(x => x !== idx);
       else if (memSelected.length < 2) memSelected.push(idx);
       renderMobile(container, state, { callFn, audio });
     }));
-    document.getElementById("btn-mem-val")?.addEventListener("click", () => {
-      audio.playSfx("click");
-      callFn("submitAction", { roomId: state.roomId, type: "SUBMIT_MEMORY", payload: { indices: memSelected } });
-    });
+    const valBtn = document.getElementById("btn-mem-val");
+    if (valBtn) {
+      valBtn.addEventListener("click", () => {
+        audio.playSfx("click");
+        callFn("submitAction", { roomId: state.roomId, type: "SUBMIT_MEMORY", payload: { indices: memSelected } });
+      });
+    }
     return;
   }
 
   // --- #6 CHRONO AVEUGLE ---
   if (cr.gameId === 6) {
     if (isActive) {
-      container.innerHTML = `
-        <div class="mobile-shell card" style="text-align:center;">
-          <h2 style="font-family:var(--font-title);">Stoppe le chrono à 10.00 s !</h2>
-          <button id="btn-chrono-stop" class="btn btn-danger big-buzzer">🛑 STOP</button>
-        </div>`;
+      container.innerHTML =
+        '<div class="mobile-shell card" style="text-align:center;">' +
+          '<h2 style="font-family:var(--font-title);">Stoppe le chrono à 10.00 s !</h2>' +
+          '<button id="btn-chrono-stop" class="btn btn-danger big-buzzer">🛑 STOP</button>' +
+        '</div>';
       document.getElementById("btn-chrono-stop").addEventListener("pointerdown", () => {
         audio.playSfx("buzz");
         callFn("submitAction", { roomId: state.roomId, type: "STOP" });
       });
     } else {
-      container.innerHTML = `
-        <div class="mobile-shell card" style="text-align:center;">
-          <h2 style="font-family:var(--font-title);color:var(--accent);">⚡ Brouille le chrono !</h2>
-          <button id="btn-chrono-jam" class="btn btn-cyan big-buzzer">📡 BROUILLER</button>
-        </div>`;
+      container.innerHTML =
+        '<div class="mobile-shell card" style="text-align:center;">' +
+          '<h2 style="font-family:var(--font-title);color:var(--accent);">⚡ Brouille le chrono !</h2>' +
+          '<button id="btn-chrono-jam" class="btn btn-cyan big-buzzer">📡 BROUILLER</button>' +
+        '</div>';
       document.getElementById("btn-chrono-jam").addEventListener("pointerdown", () => {
         audio.playSfx("jam");
         callFn("submitAction", { roomId: state.roomId, type: "JAM" });
@@ -381,23 +776,23 @@ export function renderMobile(container, state, { callFn, audio }) {
         { k: "green", label: "VERT", bg: "#38a169" },
         { k: "yellow", label: "JAUNE", bg: "#ecc94b" }
       ];
-      container.innerHTML = `
-        <div class="mobile-shell card" style="text-align:center;">
-          <h2 style="font-family:var(--font-title);">Couleur de l'ENCRE (${(g.index || 0) + 1}/5)</h2>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:16px;">
-            ${btns.map(b => `<button class="btn stroop-btn" data-col="${b.k}" style="background:${b.bg};color:#fff;padding:22px;">${b.label}</button>`).join("")}
-          </div>
-        </div>`;
+      container.innerHTML =
+        '<div class="mobile-shell card" style="text-align:center;">' +
+          '<h2 style="font-family:var(--font-title);">Couleur de l\'ENCRE (' + ((g.index || 0) + 1) + '/5)</h2>' +
+          '<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:16px;">' +
+            btns.map(b => '<button class="btn stroop-btn" data-col="' + b.k + '" style="background:' + b.bg + ';color:#fff;padding:22px;">' + b.label + '</button>').join("") +
+          '</div>' +
+        '</div>';
       container.querySelectorAll(".stroop-btn").forEach(b => b.addEventListener("pointerdown", () => {
         audio.playSfx("click");
         callFn("submitAction", { roomId: state.roomId, type: "ANSWER", payload: { color: b.dataset.col } });
       }));
     } else {
-      container.innerHTML = `
-        <div class="mobile-shell card" style="text-align:center;">
-          <h2 style="font-family:var(--font-title);color:var(--accent);">🌈 Vague de brouillage !</h2>
-          <button id="btn-stroop-wave" class="btn btn-danger big-buzzer">🌊 BROUILLER</button>
-        </div>`;
+      container.innerHTML =
+        '<div class="mobile-shell card" style="text-align:center;">' +
+          '<h2 style="font-family:var(--font-title);color:var(--accent);">🌈 Vague de brouillage !</h2>' +
+          '<button id="btn-stroop-wave" class="btn btn-danger big-buzzer">🌊 BROUILLER</button>' +
+        '</div>';
       document.getElementById("btn-stroop-wave").addEventListener("click", () => {
         audio.playSfx("flash");
         callFn("submitAction", { roomId: state.roomId, type: "WAVE" });
@@ -409,11 +804,11 @@ export function renderMobile(container, state, { callFn, audio }) {
   // --- #8 CALCUL EXPRESS ---
   if (cr.gameId === 8) {
     if (!isActive) {
-      container.innerHTML = `
-        <div class="mobile-shell card" style="text-align:center;">
-          <h2 style="font-family:var(--font-title);color:var(--accent);">🔀 Mélange son pavé !</h2>
-          <button id="btn-calc-shuffle" class="btn btn-danger big-buzzer">🔀 MÉLANGER</button>
-        </div>`;
+      container.innerHTML =
+        '<div class="mobile-shell card" style="text-align:center;">' +
+          '<h2 style="font-family:var(--font-title);color:var(--accent);">🔀 Mélange son pavé !</h2>' +
+          '<button id="btn-calc-shuffle" class="btn btn-danger big-buzzer">🔀 MÉLANGER</button>' +
+        '</div>';
       document.getElementById("btn-calc-shuffle").addEventListener("click", () => {
         audio.playSfx("click");
         callFn("submitAction", { roomId: state.roomId, type: "SHUFFLE" });
@@ -421,16 +816,17 @@ export function renderMobile(container, state, { callFn, audio }) {
       return;
     }
 
+    const op = g.ops ? g.ops[g.index || 0] : null;
     const digits = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].sort((a, b) => Math.sin(a * (g.shuffleSeed || 1)) - Math.sin(b * (g.shuffleSeed || 1)));
-    container.innerHTML = `
-      <div class="mobile-shell card" style="text-align:center;">
-        <div style="font-size:1.6rem;font-family:var(--font-title);color:var(--accent);">${g.ops?.[g.index || 0]?.expr} = <span id="calc-disp">${calcInput || "_"}</span></div>
-        <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:14px 0;">
-          ${digits.map(d => `<button class="btn btn-ghost calc-key" data-d="${d}" style="font-size:1.4rem;">${d}</button>`).join("")}
-          <button id="calc-clr" class="btn btn-danger">⌫</button>
-          <button id="calc-ok" class="btn btn-success">OK</button>
-        </div>
-      </div>`;
+    container.innerHTML =
+      '<div class="mobile-shell card" style="text-align:center;">' +
+        '<div style="font-size:1.6rem;font-family:var(--font-title);color:var(--accent);">' + (op ? op.expr : "") + ' = <span id="calc-disp">' + (calcInput || "_") + '</span></div>' +
+        '<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:14px 0;">' +
+          digits.map(d => '<button class="btn btn-ghost calc-key" data-d="' + d + '" style="font-size:1.4rem;">' + d + '</button>').join("") +
+          '<button id="calc-clr" class="btn btn-danger">⌫</button>' +
+          '<button id="calc-ok" class="btn btn-success">OK</button>' +
+        '</div>' +
+      '</div>';
     container.querySelectorAll(".calc-key").forEach(b => b.addEventListener("pointerdown", () => {
       if (calcInput.length < 3) calcInput += b.dataset.d;
       document.getElementById("calc-disp").textContent = calcInput;
@@ -451,14 +847,15 @@ export function renderMobile(container, state, { callFn, audio }) {
   // --- #9 LE FUNAMBULE ---
   if (cr.gameId === 9) {
     if (!isActive) {
-      container.innerHTML = `
-        <div class="mobile-shell card" style="text-align:center;">
-          <h2 style="font-family:var(--font-title);color:var(--accent);">💨 Envoie des rafales ! (${g.gustsLeft ?? 4} restantes)</h2>
-          <div style="display:flex;gap:12px;justify-content:center;margin-top:16px;">
-            <button class="btn btn-cyan gust-btn" data-dir="-1" ${(g.gustsLeft ?? 0) <= 0 ? "disabled" : ""}>⬅️ Vent Gauche</button>
-            <button class="btn btn-cyan gust-btn" data-dir="1" ${(g.gustsLeft ?? 0) <= 0 ? "disabled" : ""}>Vent Droite ➡️</button>
-          </div>
-        </div>`;
+      const gustsLeft = g.gustsLeft != null ? g.gustsLeft : 4;
+      container.innerHTML =
+        '<div class="mobile-shell card" style="text-align:center;">' +
+          '<h2 style="font-family:var(--font-title);color:var(--accent);">💨 Envoie des rafales ! (' + gustsLeft + ' restantes)</h2>' +
+          '<div style="display:flex;gap:12px;justify-content:center;margin-top:16px;">' +
+            '<button class="btn btn-cyan gust-btn" data-dir="-1" ' + (gustsLeft <= 0 ? "disabled" : "") + '>⬅️ Vent Gauche</button>' +
+            '<button class="btn btn-cyan gust-btn" data-dir="1" ' + (gustsLeft <= 0 ? "disabled" : "") + '>Vent Droite ➡️</button>' +
+          '</div>' +
+        '</div>';
       container.querySelectorAll(".gust-btn").forEach(b => b.addEventListener("click", () => {
         audio.playSfx("flash");
         callFn("submitAction", { roomId: state.roomId, type: "GUST", payload: { dir: Number(b.dataset.dir) } });
@@ -466,26 +863,25 @@ export function renderMobile(container, state, { callFn, audio }) {
       return;
     }
 
-    // Joueur actif : simulation physique d'équilibre (12 s, chute > 30°)
     if (g.lastGust && g.lastGust.at > lastGustSeen) {
       lastGustSeen = g.lastGust.at;
       window.__funambuleGust = (window.__funambuleGust || 0) + (g.lastGust.dir * 8);
     }
     if (document.getElementById("funambule-bar")) return;
 
-    container.innerHTML = `
-      <div class="mobile-shell card" style="text-align:center;">
-        <div id="fun-time" class="timer-pill">12.0 s</div>
-        <div style="height:140px;display:flex;align-items:center;justify-content:center;">
-          <div id="funambule-bar" style="width:180px;height:14px;background:var(--accent);border-radius:8px;transition:transform 0.05s;"></div>
-        </div>
-        <div style="display:flex;gap:16px;justify-content:center;">
-          <button id="fun-left" class="btn btn-cyan" style="flex:1;padding:24px;">⬅️ -4°</button>
-          <button id="fun-right" class="btn btn-cyan" style="flex:1;padding:24px;">+4° ➡️</button>
-        </div>
-      </div>`;
+    container.innerHTML =
+      '<div class="mobile-shell card" style="text-align:center;">' +
+        '<div id="fun-time" class="timer-pill">12.0 s</div>' +
+        '<div style="height:140px;display:flex;align-items:center;justify-content:center;">' +
+          '<div id="funambule-bar" style="width:180px;height:14px;background:var(--accent);border-radius:8px;transition:transform 0.05s;"></div>' +
+        '</div>' +
+        '<div style="display:flex;gap:16px;justify-content:center;">' +
+          '<button id="fun-left" class="btn btn-cyan" style="flex:1;padding:24px;">⬅️ -4°</button>' +
+          '<button id="fun-right" class="btn btn-cyan" style="flex:1;padding:24px;">+4° ➡️</button>' +
+        '</div>' +
+      '</div>';
 
-    let angle = (Math.random() < 0.5 ? -3 : 3);
+    let angle = Math.random() < 0.5 ? -3 : 3;
     let timeLeft = 12.0;
     let ended = false;
     let lastT = performance.now();
@@ -500,7 +896,6 @@ export function renderMobile(container, state, { callFn, audio }) {
       lastT = now;
       timeLeft -= dt;
 
-      // Dérive naturelle + rafale éventuelle
       const drift = (angle >= 0 ? 1 : -1) * (6 + Math.abs(angle) * 0.45) * dt;
       angle += drift;
       if (window.__funambuleGust) {
@@ -509,8 +904,8 @@ export function renderMobile(container, state, { callFn, audio }) {
         window.__funambuleGust -= chunk;
       }
 
-      document.getElementById("funambule-bar").style.transform = `rotate(${angle}deg)`;
-      document.getElementById("fun-time").textContent = `${Math.max(0, timeLeft).toFixed(1)} s`;
+      document.getElementById("funambule-bar").style.transform = "rotate(" + angle + "deg)";
+      document.getElementById("fun-time").textContent = Math.max(0, timeLeft).toFixed(1) + " s";
 
       if (Math.abs(angle) > 30) {
         ended = true;
