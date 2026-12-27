@@ -1,0 +1,1336 @@
+/**
+ * SBEUL PARTY v2.7 — Backend Autoritaire (Firebase Cloud Functions v2 + RTDB)
+ * Namespace dédié : /party-game-room/{roomId}
+ */
+
+const { onCall, HttpsError } = require("firebase-functions/v2/https");
+const { setGlobalOptions } = require("firebase-functions/v2");
+const admin = require("firebase-admin");
+const {
+  LADDERS, WHEELS, MINIGAMES,
+  VERITE_QUESTIONS, POTES_QCM, MIME_ANIMALS,
+  PICTIONARY_OBJECTS, QUIZ_QUESTIONS, CLAVIER_PHRASES
+} = require("./gameData");
+
+admin.initializeApp();
+setGlobalOptions({ region: "europe-west1", maxInstances: 20 });
+
+const db = admin.database();
+const ROOMS_ROOT = "party-game-room";
+
+// --- UTILITAIRES ---
+
+function genRoomCode() {
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  let code = "";
+  for (let i = 0; i < 4; i++) code += chars[Math.floor(Math.random() * chars.length)];
+  return code;
+}
+
+function clamp(v, min = 0, max = 20) {
+  return Math.max(min, Math.min(max, v));
+}
+
+function randItem(arr) {
+  return arr[Math.floor(Math.random() * arr.length)];
+}
+
+function randInt(min, max) {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+
+function normalizeLoose(str) {
+  return String(str || "")
+    .toLowerCase()
+    .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/^(le |la |les |l'|un |une |des )/i, "")
+    .replace(/[^a-z0-9]/g, "")
+    .trim();
+}
+
+function levenshtein(a, b) {
+  const m = a.length, n = b.length;
+  const dp = Array.from({ length: m + 1 }, () => Array(n + 1).fill(0));
+  for (let i = 0; i <= m; i++) dp[i][0] = i;
+  for (let j = 0; j <= n; j++) dp[0][j] = j;
+  for (let i = 1; i <= m; i++) {
+    for (let j = 1; j <= n; j++) {
+      dp[i][j] = a[i - 1] === b[j - 1]
+        ? dp[i - 1][j - 1]
+        : 1 + Math.min(dp[i - 1][j], dp[i][j - 1], dp[i - 1][j - 1]);
+    }
+  }
+  return dp[m][n];
+}
+
+function isLooseMatch(input, targets) {
+  const norm = normalizeLoose(input);
+  if (!norm) return false;
+  const list = Array.isArray(targets) ? targets : [targets];
+  return list.some(t => {
+    const nt = normalizeLoose(t);
+    if (norm === nt) return true;
+    return nt.length >= 4 && levenshtein(norm, nt) <= 1;
+  });
+}
+
+function normalizeStrictClavier(str) {
+  return String(str || "")
+    .replace(/[’‘]/g, "'")
+    .replace(/[—–]/g, "-")
+    .replace(/\u00A0/g, " ")
+    .replace(/\s+([!?])/g, "$1")
+    .trim();
+}
+
+function getRoomRef(roomId) {
+  return db.ref(`${ROOMS_ROOT}/${String(roomId).toUpperCase()}`);
+}
+
+async function loadRoom(roomId) {
+  const snap = await getRoomRef(roomId).get();
+  if (!snap.exists()) throw new HttpsError("not-found", "Salle introuvable.");
+  return snap.val();
+}
+
+function getOrderedPlayerIds(pub) {
+  const order = pub.turnOrder || Object.keys(pub.players || {});
+  return order.filter(uid => pub.players && pub.players[uid]);
+}
+
+function drawTwoGames(bag) {
+  let currentBag = Array.isArray(bag) ? [...bag] : Object.keys(MINIGAMES).map(Number);
+  if (currentBag.length === 0) currentBag = Object.keys(MINIGAMES).map(Number);
+
+  if (currentBag.length === 1) {
+    const first = currentBag[0];
+    const rest = Object.keys(MINIGAMES).map(Number).filter(id => id !== first);
+    const second = randItem(rest);
+    return { choices: [first, second], nextBag: rest, refilled: true };
+  }
+  const idx1 = Math.floor(Math.random() * currentBag.length);
+  const first = currentBag[idx1];
+  const remaining = currentBag.filter(id => id !== first);
+  const second = randItem(remaining);
+  return { choices: [first, second], nextBag: currentBag, refilled: false };
+}
+
+function generateMathOps() {
+  const ops = [];
+  for (let i = 0; i < 5; i++) {
+    const type = randItem(["+", "-", "*"]);
+    let a, b, ans;
+    if (type === "+") {
+      a = randInt(3, 35); b = randInt(2, 50 - a); ans = a + b;
+    } else if (type === "-") {
+      a = randInt(10, 50); b = randInt(2, a); ans = a - b;
+    } else {
+      a = randInt(2, 10); b = randInt(2, 10); ans = a * b;
+    }
+    ops.push({ expr: `${a} ${type === "*" ? "×" : type} ${b}`, ans });
+  }
+  return ops;
+}
+
+function generateStroopItems() {
+  const colors = [
+    { name: "ROUGE",  key: "red",    hex: "#e53e3e" },
+    { name: "BLEU",   key: "blue",   hex: "#3182ce" },
+    { name: "VERT",   key: "green",  hex: "#38a169" },
+    { name: "JAUNE",  key: "yellow", hex: "#ecc94b" }
+  ];
+  const items = [];
+  for (let i = 0; i < 5; i++) {
+    const word = randItem(colors);
+    const ink = randItem(colors.filter(c => c.key !== word.key));
+    items.push({ word: word.name, inkKey: ink.key, inkHex: ink.hex });
+  }
+  return items;
+}
+
+// --- 1. CRÉATION & LOBBY ---
+
+exports.createRoom = onCall(async (req) => {
+  if (!req.auth) throw new HttpsError("unauthenticated", "Auth requise.");
+  const hostUid = req.auth.uid;
+  let roomId = genRoomCode();
+  for (let i = 0; i < 5; i++) {
+    const exists = (await getRoomRef(roomId).get()).exists();
+    if (!exists) break;
+    roomId = genRoomCode();
+  }
+
+  const initialData = {
+    public: {
+      roomId,
+      hostUid,
+      phase: "LOBBY",
+      testMode: false,
+      roundNumber: 0,
+      turnIndex: 0,
+      turnOrder: [],
+      bonusTurnQueue: [],
+      players: {},
+      wheelHistory: { bonus: null, trap: null, event: null },
+      updatedAt: Date.now()
+    },
+    secrets: {
+      gameBag: Object.keys(MINIGAMES).map(Number)
+    }
+  };
+
+  await getRoomRef(roomId).set(initialData);
+  return { roomId };
+});
+
+exports.joinRoom = onCall(async (req) => {
+  if (!req.auth) throw new HttpsError("unauthenticated", "Auth requise.");
+  const uid = req.auth.uid;
+  const { roomId, pseudo, color } = req.data || {};
+  const room = await loadRoom(roomId);
+  const pub = room.public;
+
+  // Reconnexion automatique si déjà présent
+  if (pub.players && pub.players[uid]) {
+    await getRoomRef(roomId).child(`public/players/${uid}/connected`).set(true);
+    return { reconnected: true, player: pub.players[uid] };
+  }
+
+  if (pub.phase !== "LOBBY") {
+    throw new HttpsError("failed-precondition", "La partie est déjà lancée.");
+  }
+
+  const cleanPseudo = String(pseudo || "").trim().slice(0, 14);
+  if (!cleanPseudo) throw new HttpsError("invalid-argument", "Pseudo requis.");
+  if (!LADDERS[color]) throw new HttpsError("invalid-argument", "Couleur invalide.");
+
+  const players = pub.players || {};
+  const list = Object.values(players);
+  if (list.length >= 10) throw new HttpsError("resource-exhausted", "Salle pleine (10 joueurs max).");
+  if (list.some(p => p.color === color)) throw new HttpsError("already-exists", "Couleur déjà prise.");
+  if (list.some(p => p.pseudo.toLowerCase() === cleanPseudo.toLowerCase())) {
+    throw new HttpsError("already-exists", "Pseudo déjà pris.");
+  }
+
+  const player = {
+    uid,
+    pseudo: cleanPseudo,
+    color,
+    pos: 0,
+    shield: false,
+    doubleMise: false,
+    brake: false,
+    connected: true,
+    joinedAt: Date.now()
+  };
+
+  const turnOrder = [...(pub.turnOrder || []), uid];
+  await getRoomRef(roomId).child("public").update({
+    [`players/${uid}`]: player,
+    turnOrder,
+    updatedAt: Date.now()
+  });
+
+  return { reconnected: false, player };
+});
+
+exports.returnToLobby = onCall(async (req) => {
+  if (!req.auth) throw new HttpsError("unauthenticated", "Auth requise.");
+  const { roomId } = req.data || {};
+  const room = await loadRoom(roomId);
+  if (room.public.hostUid !== req.auth.uid) {
+    throw new HttpsError("permission-denied", "Réservé à l'Hôte.");
+  }
+
+  const updates = {
+    "public/phase": "LOBBY",
+    "public/testMode": false,
+    "public/currentRound": null,
+    "public/wheelQueue": null,
+    "public/activeWheel": null,
+    "public/winners": null,
+    "public/updatedAt": Date.now(),
+    "secrets/round": null,
+    "private": null
+  };
+
+  await getRoomRef(roomId).update(updates);
+  return { ok: true };
+});
+
+// --- 2. LANCEMENT PARTIE OU TEST LIBRE 1 À 1 ---
+
+exports.startGame = onCall(async (req) => {
+  if (!req.auth) throw new HttpsError("unauthenticated", "Auth requise.");
+  const { roomId, testGameId, testWheelType, resetPositions } = req.data || {};
+  const room = await loadRoom(roomId);
+  const pub = room.public;
+
+  if (pub.hostUid !== req.auth.uid) {
+    throw new HttpsError("permission-denied", "Seul l'Hôte peut lancer.");
+  }
+
+  const playerIds = getOrderedPlayerIds(pub);
+  if (playerIds.length < 2) {
+    throw new HttpsError("failed-precondition", "Il faut au moins 2 joueurs connectés.");
+  }
+
+  // Optionnel : réinitialiser les positions (partie complète)
+  const updates = {};
+  if (resetPositions || (!testGameId && !testWheelType)) {
+    for (const uid of playerIds) {
+      updates[`public/players/${uid}/pos`] = 0;
+      updates[`public/players/${uid}/shield`] = false;
+      updates[`public/players/${uid}/doubleMise`] = false;
+      updates[`public/players/${uid}/brake`] = false;
+    }
+    updates["public/roundNumber"] = 0;
+    updates["public/turnIndex"] = 0;
+    updates["public/bonusTurnQueue"] = [];
+    updates["public/wheelHistory"] = { bonus: null, trap: null, event: null };
+    updates["secrets/gameBag"] = Object.keys(MINIGAMES).map(Number);
+  }
+
+  // Mode test d'une mini-roue directement depuis le lobby
+  if (testWheelType && WHEELS[testWheelType]) {
+    const activeUid = playerIds[0];
+    updates["public/testMode"] = true;
+    updates["public/phase"] = "WHEELS";
+    updates["public/wheelQueue"] = [{ uid: activeUid, type: testWheelType, isRebound: false, test: true }];
+    updates["public/updatedAt"] = Date.now();
+    await getRoomRef(roomId).update(updates);
+    return await spinNextWheelInternal(roomId);
+  }
+
+  // Mode test d'un mini-jeu précis (1 à 1 depuis le lobby)
+  if (testGameId && MINIGAMES[testGameId]) {
+    const activeUid = playerIds[0];
+    updates["public/testMode"] = true;
+    updates["public/roundNumber"] = (pub.roundNumber || 0) + 1;
+    await getRoomRef(roomId).update(updates);
+    return await prepareMinigameRound(roomId, activeUid, Number(testGameId), true);
+  }
+
+  // Partie complète normale : Phase 1 (Choix du mini-jeu)
+  const activeUid = playerIds[0];
+  const { choices, nextBag } = drawTwoGames(Object.keys(MINIGAMES).map(Number));
+  updates["public/testMode"] = false;
+  updates["public/phase"] = "CHOOSE_GAME";
+  updates["public/roundNumber"] = 1;
+  updates["public/currentRound"] = {
+    roundId: `r1_${Date.now()}`,
+    activeUid,
+    choices,
+    deadline: Date.now() + 10000
+  };
+  updates["secrets/gameBag"] = nextBag;
+  updates["public/updatedAt"] = Date.now();
+
+  await getRoomRef(roomId).update(updates);
+  return { ok: true, phase: "CHOOSE_GAME", choices };
+});
+
+// --- 3. CHOIX DU MINI-JEU ---
+
+exports.selectMinigame = onCall(async (req) => {
+  if (!req.auth) throw new HttpsError("unauthenticated", "Auth requise.");
+  const { roomId, gameId } = req.data || {};
+  const room = await loadRoom(roomId);
+  const pub = room.public;
+
+  if (pub.phase !== "CHOOSE_GAME" || !pub.currentRound) {
+    throw new HttpsError("failed-precondition", "Pas en phase de choix.");
+  }
+
+  const isHostTimeout = pub.hostUid === req.auth.uid && Date.now() >= (pub.currentRound.deadline || 0);
+  if (pub.currentRound.activeUid !== req.auth.uid && !isHostTimeout) {
+    throw new HttpsError("permission-denied", "Ce n'est pas ton tour de choisir.");
+  }
+
+  const choices = pub.currentRound.choices || [];
+  const chosenId = choices.includes(Number(gameId)) ? Number(gameId) : randItem(choices);
+
+  // Consommer uniquement le jeu choisi dans le sac
+  const currentBag = (room.secrets && room.secrets.gameBag) || Object.keys(MINIGAMES).map(Number);
+  const nextBag = currentBag.filter(id => id !== chosenId);
+  await getRoomRef(roomId).child("secrets/gameBag").set(nextBag);
+
+  return await prepareMinigameRound(roomId, pub.currentRound.activeUid, chosenId, false);
+});
+
+// --- PRÉPARATION D'UNE MANCHE DE MINI-JEU ---
+
+async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
+  const room = await loadRoom(roomId);
+  const pub = room.public;
+  const playerIds = getOrderedPlayerIds(pub);
+  const others = playerIds.filter(id => id !== activeUid);
+  const is2P = playerIds.length === 2;
+  const meta = MINIGAMES[gameId];
+  const roundId = `r${pub.roundNumber || 1}_g${gameId}_${Date.now()}`;
+
+  // Attribution des rôles
+  const roles = {};
+  roles[activeUid] = "active";
+
+  if (gameId === 4) {
+    // Réflexe Éclair : 1 Piégeur aléatoire parmi les autres
+    const trapper = randItem(others);
+    roles[trapper] = "trapper";
+    others.filter(id => id !== trapper).forEach(id => { roles[id] = "bettor"; });
+  } else if (gameId === 13 || gameId === 14) {
+    // Duels : adversaire choisi (auto si 2P, aléatoire ici pour fluidité 1er déploiement)
+    const opp = randItem(others);
+    roles[opp] = "duelist";
+    others.filter(id => id !== opp).forEach(id => { roles[id] = "bettor"; });
+  } else if (gameId === 15) {
+    // La Bombe : 2 à 4 participants
+    const maxExtra = Math.min(3, others.length);
+    const shuffled = [...others].sort(() => Math.random() - 0.5);
+    const participants = shuffled.slice(0, maxExtra);
+    participants.forEach(id => { roles[id] = "participant"; });
+    shuffled.slice(maxExtra).forEach(id => { roles[id] = "bettor"; });
+  } else if ([3, 6, 7, 8, 9].includes(gameId)) {
+    others.forEach(id => { roles[id] = is2P ? "saboteur" : "bettor"; });
+  } else if (gameId === 5) {
+    others.forEach(id => { roles[id] = "bettor"; });
+  } else {
+    others.forEach(id => { roles[id] = "player"; });
+  }
+
+  // Déterminer si une fenêtre de pari s'ouvre
+  const bettors = Object.keys(roles).filter(uid => roles[uid] === "bettor");
+  const canBet = meta.betting && bettors.length > 0 && !(is2P && [3, 4, 6, 7, 8, 9, 13, 14, 15].includes(gameId));
+
+  // Préparation des données spécifiques au jeu (publiques vs secrètes)
+  const gamePublic = { startedAt: Date.now() };
+  const gameSecret = {};
+  const privateWrites = {};
+
+  if (gameId === 1) {
+    gamePublic.question = randItem(VERITE_QUESTIONS);
+    gamePublic.step = is2P ? "LOCK_BLUFF" : "SPEAK";
+    gamePublic.deadline = Date.now() + (is2P ? 10000 : 30000);
+    gameSecret.votes = {};
+  } else if (gameId === 2) {
+    const item = randItem(POTES_QCM);
+    gamePublic.question = item.q;
+    gamePublic.choices = item.choices;
+    gamePublic.step = "ACTIVE_PICK";
+    gamePublic.deadline = Date.now() + 15000;
+    gameSecret.guesses = {};
+  } else if (gameId === 3) {
+    gamePublic.targetObstacles = 10;
+  } else if (gameId === 4) {
+    gamePublic.signal = "IDLE";
+    gamePublic.lastFakeAt = 0;
+    gameSecret.greenAt = Date.now() + (canBet ? 5000 : 0) + randInt(3000, 6500);
+  } else if (gameId === 5) {
+    const deck = [1, 2, 3, 4, 5, 6, 7, 8, 9].sort(() => Math.random() - 0.5);
+    const targets = [deck[0], deck[1]];
+    gamePublic.step = "MEMORIZE";
+    gamePublic.cards = deck; // masqué côté client après 12s, et effacé du public au passage GUESS
+    gamePublic.targets = targets;
+    gameSecret.deck = deck;
+    gameSecret.targets = targets;
+  } else if (gameId === 6) {
+    gamePublic.targetSec = 10.0;
+    gamePublic.toleranceSec = 0.75;
+    gamePublic.lastJamAt = 0;
+  } else if (gameId === 7) {
+    gamePublic.items = generateStroopItems();
+    gamePublic.index = 0;
+    gamePublic.waveUntil = 0;
+  } else if (gameId === 8) {
+    gamePublic.ops = generateMathOps();
+    gamePublic.index = 0;
+    gamePublic.shuffleSeed = 1;
+    gamePublic.deadline = Date.now() + (canBet ? 5000 : 0) + 15000;
+  } else if (gameId === 9) {
+    gamePublic.durationSec = 12;
+    gamePublic.gustsLeft = 4;
+  } else if (gameId === 10) {
+    const word = randItem(MIME_ANIMALS);
+    gamePublic.deadline = Date.now() + 90000;
+    gamePublic.foundCount = 0;
+    gameSecret.word = word;
+    gameSecret.attempts = {};
+    gameSecret.foundOrder = [];
+    privateWrites[activeUid] = { secretWord: word };
+  } else if (gameId === 11) {
+    const word = randItem(PICTIONARY_OBJECTS);
+    gamePublic.deadline = Date.now() + 90000;
+    gamePublic.foundCount = 0;
+    gameSecret.word = word;
+    gameSecret.attempts = {};
+    gameSecret.foundOrder = [];
+    privateWrites[activeUid] = { secretWord: word };
+  } else if (gameId === 12) {
+    const item = randItem(QUIZ_QUESTIONS);
+    gamePublic.question = item.q;
+    gamePublic.buzzerOpen = true;
+    gamePublic.lockedBy = null;
+    gamePublic.buzzedUids = {};
+    gamePublic.hasError = false;
+    gamePublic.deadline = Date.now() + 15000;
+    gameSecret.answers = item.a;
+  } else if (gameId === 13) {
+    const duelist = Object.keys(roles).find(u => roles[u] === "duelist");
+    gamePublic.duelists = [activeUid, duelist];
+    gamePublic.scores = { [activeUid]: 0, [duelist]: 0 };
+    gamePublic.subRound = 1;
+    gamePublic.maxSubRounds = 5;
+    gameSecret.moves = {};
+  } else if (gameId === 14) {
+    const duelist = Object.keys(roles).find(u => roles[u] === "duelist");
+    gamePublic.duelists = [activeUid, duelist];
+    gamePublic.phrase = randItem(CLAVIER_PHRASES);
+    gamePublic.progress = { [activeUid]: 0, [duelist]: 0 };
+    gamePublic.deadline = Date.now() + (canBet ? 5000 : 0) + 35000;
+  } else if (gameId === 15) {
+    const parts = [activeUid, ...Object.keys(roles).filter(u => roles[u] === "participant")];
+    const [minT, maxT] = parts.length === 2 ? [7, 15] : parts.length === 3 ? [9, 18] : [11, 22];
+    gamePublic.participants = parts;
+    gamePublic.holderIndex = 0;
+    gamePublic.pumps = 0;
+    gamePublic.exploded = false;
+    gameSecret.threshold = randInt(minT, maxT);
+  }
+
+  const nextPhase = canBet ? "BETTING" : "PLAYING";
+  const currentRound = {
+    roundId,
+    gameId,
+    code: meta.code,
+    name: meta.name,
+    bgm: meta.bgm,
+    activeUid,
+    roles,
+    is2P,
+    bettingOpen: canBet,
+    betDeadline: canBet ? Date.now() + 5000 : null,
+    betsCount: 0,
+    game: gamePublic
+  };
+
+  const updates = {
+    "public/phase": nextPhase,
+    "public/currentRound": currentRound,
+    "public/updatedAt": Date.now(),
+    "secrets/round": {
+      roundId,
+      bets: {},
+      game: gameSecret
+    },
+    "private": privateWrites
+  };
+
+  await getRoomRef(roomId).update(updates);
+  return { ok: true, phase: nextPhase, roundId, gameId };
+}
+
+// --- 4. PARIS (PHASE 2) ---
+
+exports.placeBet = onCall(async (req) => {
+  if (!req.auth) throw new HttpsError("unauthenticated", "Auth requise.");
+  const uid = req.auth.uid;
+  const { roomId, choice } = req.data || {};
+  const room = await loadRoom(roomId);
+  const pub = room.public;
+
+  if (pub.phase !== "BETTING" || !pub.currentRound) {
+    throw new HttpsError("failed-precondition", "Paris fermés.");
+  }
+  if (pub.currentRound.roles[uid] !== "bettor") {
+    throw new HttpsError("permission-denied", "Tu n'es pas parieur sur cette manche.");
+  }
+  if (pub.players[uid] && pub.players[uid].brake) {
+    throw new HttpsError("failed-precondition", "Coup de frein actif : pari verrouillé !");
+  }
+
+  await getRoomRef(roomId).child(`secrets/round/bets/${uid}`).set(String(choice));
+  const betsSnap = await getRoomRef(roomId).child("secrets/round/bets").get();
+  const count = betsSnap.exists() ? Object.keys(betsSnap.val()).length : 1;
+  await getRoomRef(roomId).child("public/currentRound/betsCount").set(count);
+
+  return { ok: true };
+});
+
+// --- 5. ACTIONS DES 15 MINI-JEUX ---
+
+exports.submitAction = onCall(async (req) => {
+  if (!req.auth) throw new HttpsError("unauthenticated", "Auth requise.");
+  const uid = req.auth.uid;
+  const { roomId, type, payload } = req.data || {};
+  const room = await loadRoom(roomId);
+  const pub = room.public;
+  const sec = (room.secrets && room.secrets.round) || {};
+  const cr = pub.currentRound;
+
+  if (pub.phase !== "PLAYING" || !cr) {
+    throw new HttpsError("failed-precondition", "Aucun mini-jeu en cours.");
+  }
+
+  const gid = cr.gameId;
+  const ref = getRoomRef(roomId);
+
+  // JEU #1 : VÉRITÉ DU GROUPE
+  if (gid === 1) {
+    if (type === "LOCK_BLUFF" && uid === cr.activeUid && cr.is2P) {
+      await ref.child("secrets/round/game/activeTruth").set(payload.value); // "TRUTH" | "LIE"
+      await ref.child("public/currentRound/game").update({ step: "SPEAK", deadline: Date.now() + 30000 });
+      return { ok: true };
+    }
+    if (type === "DONE_SPEAKING" && (uid === cr.activeUid || uid === pub.hostUid)) {
+      await ref.child("public/currentRound/game").update({ step: "VOTE", deadline: Date.now() + 15000 });
+      return { ok: true };
+    }
+    if (type === "VOTE" && uid !== cr.activeUid) {
+      await ref.child(`secrets/round/game/votes/${uid}`).set(payload.value);
+      const vSnap = await ref.child("secrets/round/game/votes").get();
+      const votes = vSnap.val() || {};
+      const expected = getOrderedPlayerIds(pub).length - 1;
+      await ref.child("public/currentRound/game/votesCount").set(Object.keys(votes).length);
+      if (Object.keys(votes).length >= expected) {
+        return await finishVerite(roomId);
+      }
+      return { ok: true };
+    }
+  }
+
+  // JEU #2 : TU CONNAIS TES POTES ?
+  if (gid === 2) {
+    if (type === "ACTIVE_PICK" && uid === cr.activeUid) {
+      await ref.child("secrets/round/game/solution").set(Number(payload.index));
+      await ref.child("public/currentRound/game").update({ step: "GUESS", deadline: Date.now() + 15000 });
+      return { ok: true };
+    }
+    if (type === "GUESS" && uid !== cr.activeUid) {
+      await ref.child(`secrets/round/game/guesses/${uid}`).set(Number(payload.index));
+      const gSnap = await ref.child("secrets/round/game/guesses").get();
+      const guesses = gSnap.val() || {};
+      const expected = getOrderedPlayerIds(pub).length - 1;
+      await ref.child("public/currentRound/game/guessesCount").set(Object.keys(guesses).length);
+      if (Object.keys(guesses).length >= expected) {
+        return await finishPotes(roomId);
+      }
+      return { ok: true };
+    }
+  }
+
+  // JEU #3 : FLAPPY CLIMB
+  if (gid === 3) {
+    if (type === "SABOTAGE" && uid !== cr.activeUid) {
+      await ref.child("public/currentRound/game/lastSabotage").set({ by: pub.players[uid].pseudo, at: Date.now() });
+      return { ok: true };
+    }
+    if (type === "FINISH" && (uid === cr.activeUid || uid === pub.hostUid)) {
+      const success = Boolean(payload.success);
+      return await finishSolo(roomId, success, success ? "10 obstacles franchis !" : "Crash en plein vol !");
+    }
+  }
+
+  // JEU #4 : RÉFLEXE ÉCLAIR
+  if (gid === 4) {
+    if (type === "FAKE_FLASH" && cr.roles[uid] === "trapper") {
+      const now = Date.now();
+      if (now - (cr.game.lastFakeAt || 0) < 1000) return { ok: false };
+      await ref.child("public/currentRound/game").update({ signal: "ORANGE", lastFakeAt: now });
+      return { ok: true };
+    }
+    if (type === "BUZZ" && uid === cr.activeUid) {
+      const now = Date.now();
+      const greenAt = (sec.game && sec.game.greenAt) || now + 9999;
+      if (now < greenAt) {
+        // Faux départ
+        const trapped = (now - (cr.game.lastFakeAt || 0)) <= 1200;
+        const trapperUid = Object.keys(cr.roles).find(u => cr.roles[u] === "trapper");
+        const scores = {};
+        if (trapped && trapperUid) scores[trapperUid] = 1;
+        return await concludeRound(roomId, scores, "FAIL", trapped ? "Piégé par le faux flash !" : "Faux départ !");
+      }
+      const reaction = now - greenAt;
+      const success = reaction <= 450;
+      return await finishSolo(roomId, success, `Temps de réaction : ${reaction} ms`);
+    }
+  }
+
+  // JEU #5 : MÉMOIRE 9 CARTES
+  if (gid === 5) {
+    if (type === "HIDE_CARDS" && uid === pub.hostUid) {
+      await ref.child("public/currentRound/game").update({ step: "GUESS", cards: null, deadline: Date.now() + 90000 });
+      return { ok: true };
+    }
+    if (type === "SUBMIT_MEMORY" && uid === cr.activeUid) {
+      const picks = Array.isArray(payload.indices) ? payload.indices.map(Number) : [];
+      const deck = (sec.game && sec.game.deck) || [];
+      const targets = (sec.game && sec.game.targets) || [];
+      const pickedCards = picks.map(i => deck[i]);
+      const ok = picks.length === 2 && picks[0] !== picks[1] && targets.every(t => pickedCards.includes(t));
+      return await finishSolo(roomId, ok, ok ? "Mémoire d'éléphant !" : "Raté !");
+    }
+  }
+
+  // JEU #6 : CHRONO AVEUGLE
+  if (gid === 6) {
+    if (type === "JAM" && uid !== cr.activeUid) {
+      const now = Date.now();
+      if (now - (cr.game.lastJamAt || 0) < 1500) return { ok: false };
+      await ref.child("public/currentRound/game").update({
+        lastJamAt: now,
+        lastJammer: pub.players[uid].pseudo,
+        fakeTime: (Math.random() * 12 + 2).toFixed(2)
+      });
+      return { ok: true };
+    }
+    if (type === "STOP" && uid === cr.activeUid) {
+      const elapsed = (Date.now() - (cr.game.startedAt || Date.now())) / 1000;
+      const diff = Math.abs(elapsed - cr.game.targetSec);
+      const ok = diff <= cr.game.toleranceSec;
+      return await finishSolo(roomId, ok, `Arrêté à ${elapsed.toFixed(2)} s (cible : 10.00 s)`);
+    }
+  }
+
+  // JEU #7 : PIÈGE DES COULEURS (STROOP)
+  if (gid === 7) {
+    if (type === "WAVE" && uid !== cr.activeUid) {
+      await ref.child("public/currentRound/game/waveUntil").set(Date.now() + 1500);
+      return { ok: true };
+    }
+    if (type === "ANSWER" && uid === cr.activeUid) {
+      const idx = cr.game.index || 0;
+      const expected = cr.game.items[idx].inkKey;
+      if (payload.color !== expected) {
+        return await finishSolo(roomId, false, "Mauvaise couleur d'encre !");
+      }
+      if (idx + 1 >= cr.game.items.length) {
+        return await finishSolo(roomId, true, "5/5 sans faute !");
+      }
+      await ref.child("public/currentRound/game/index").set(idx + 1);
+      return { ok: true };
+    }
+  }
+
+  // JEU #8 : CALCUL EXPRESS
+  if (gid === 8) {
+    if (type === "SHUFFLE" && uid !== cr.activeUid) {
+      await ref.child("public/currentRound/game/shuffleSeed").set(Date.now());
+      return { ok: true };
+    }
+    if (type === "ANSWER" && uid === cr.activeUid) {
+      const idx = cr.game.index || 0;
+      const expected = cr.game.ops[idx].ans;
+      if (Number(payload.value) !== expected) {
+        return await finishSolo(roomId, false, `Faux ! La réponse était ${expected}.`);
+      }
+      if (idx + 1 >= cr.game.ops.length) {
+        return await finishSolo(roomId, true, "5 calculs réussis !");
+      }
+      await ref.child("public/currentRound/game").update({ index: idx + 1, shuffleSeed: Date.now() });
+      return { ok: true };
+    }
+  }
+
+  // JEU #9 : LE FUNAMBULE
+  if (gid === 9) {
+    if (type === "GUST" && uid !== cr.activeUid) {
+      const left = cr.game.gustsLeft || 0;
+      if (left <= 0) return { ok: false };
+      await ref.child("public/currentRound/game").update({
+        gustsLeft: left - 1,
+        lastGust: { dir: payload.dir || 1, at: Date.now(), by: pub.players[uid].pseudo }
+      });
+      return { ok: true };
+    }
+    if (type === "FINISH" && (uid === cr.activeUid || uid === pub.hostUid)) {
+      const ok = Boolean(payload.success);
+      return await finishSolo(roomId, ok, ok ? "Équilibre parfait pendant 12 s !" : "Chute dans le vide !");
+    }
+  }
+
+  // JEUX #10 (MIME) & #11 (PICTIONARY)
+  if (gid === 10 || gid === 11) {
+    if (gid === 11 && type === "DRAW" && uid === cr.activeUid) {
+      await ref.child(`drawing/${cr.roundId}`).push(payload.stroke);
+      return { ok: true };
+    }
+    if (gid === 11 && type === "CLEAR_DRAW" && uid === cr.activeUid) {
+      await ref.child(`drawing/${cr.roundId}`).remove();
+      return { ok: true };
+    }
+    if (type === "GUESS" && uid !== cr.activeUid) {
+      const attempts = (sec.game && sec.game.attempts && sec.game.attempts[uid]) || 0;
+      const foundOrder = (sec.game && sec.game.foundOrder) || [];
+      if (attempts >= 3 || foundOrder.includes(uid)) return { ok: false };
+
+      const correct = isLooseMatch(payload.text, sec.game.word);
+      await ref.child(`secrets/round/game/attempts/${uid}`).set(attempts + 1);
+
+      if (correct) {
+        foundOrder.push(uid);
+        await ref.child("secrets/round/game/foundOrder").set(foundOrder);
+        await ref.child("public/currentRound/game/foundCount").set(foundOrder.length);
+      }
+
+      // Vérifier si tous les devineurs ont trouvé ou épuisé leurs 3 essais
+      const guessers = getOrderedPlayerIds(pub).filter(u => u !== cr.activeUid);
+      const attSnap = await ref.child("secrets/round/game/attempts").get();
+      const allAtt = attSnap.val() || {};
+      const allDone = guessers.every(g => foundOrder.includes(g) || (allAtt[g] || 0) >= 3);
+      if (allDone) {
+        return await finishMimeOrPictionary(roomId);
+      }
+      return { ok: true, correct, attemptsLeft: 3 - (attempts + 1) };
+    }
+  }
+
+  // JEU #12 : QUIZ BUZZER
+  if (gid === 12) {
+    if (type === "BUZZ") {
+      if (!cr.game.buzzerOpen || (cr.game.buzzedUids && cr.game.buzzedUids[uid])) return { ok: false };
+      await ref.child("public/currentRound/game").update({
+        buzzerOpen: false,
+        lockedBy: uid,
+        [`buzzedUids/${uid}`]: true,
+        answerDeadline: Date.now() + 10000
+      });
+      return { ok: true };
+    }
+    if (type === "ANSWER" && cr.game.lockedBy === uid) {
+      const correct = isLooseMatch(payload.text, sec.game.answers);
+      if (correct) {
+        const pts = cr.game.hasError ? 1 : 2;
+        return await concludeRound(roomId, { [uid]: pts }, "WIN", `Bonne réponse de ${pub.players[uid].pseudo} !`);
+      }
+      // Mauvaise réponse : réouverture après 1s si d'autres joueurs n'ont pas buzzé
+      const allIds = getOrderedPlayerIds(pub);
+      const buzzed = { ...(cr.game.buzzedUids || {}), [uid]: true };
+      const remaining = allIds.filter(u => !buzzed[u]);
+      if (remaining.length === 0) {
+        return await concludeRound(roomId, {}, "FAIL", `Personne n'a trouvé ! Réponse : ${sec.game.answers[0]}`);
+      }
+      await ref.child("public/currentRound/game").update({
+        buzzerOpen: true,
+        lockedBy: null,
+        hasError: true,
+        deadline: Date.now() + 15000
+      });
+      return { ok: true, correct: false };
+    }
+  }
+
+  // JEU #13 : PIERRE-FEUILLE-CISEAUX
+  if (gid === 13) {
+    if (type === "MOVE" && cr.game.duelists.includes(uid)) {
+      await ref.child(`secrets/round/game/moves/${uid}`).set(payload.move); // rock | paper | scissors
+      const mSnap = await ref.child("secrets/round/game/moves").get();
+      const moves = mSnap.val() || {};
+      const [p1, p2] = cr.game.duelists;
+      if (moves[p1] && moves[p2]) {
+        const m1 = moves[p1], m2 = moves[p2];
+        const scores = { ...cr.game.scores };
+        if (m1 !== m2) {
+          const p1Wins = (m1 === "rock" && m2 === "scissors") || (m1 === "paper" && m2 === "rock") || (m1 === "scissors" && m2 === "paper");
+          if (p1Wins) scores[p1]++; else scores[p2]++;
+        }
+        const sub = cr.game.subRound;
+        await ref.child("secrets/round/game/moves").remove();
+        await ref.child("public/currentRound/game").update({
+          lastMoves: { [p1]: m1, [p2]: m2 },
+          scores,
+          subRound: sub + 1
+        });
+        if (scores[p1] >= 2 || scores[p2] >= 2 || sub >= 5) {
+          if (scores[p1] === scores[p2]) {
+            return await concludeRound(roomId, {}, "DRAW", "Égalité après 5 manches ! Paris annulés.");
+          }
+          const winner = scores[p1] > scores[p2] ? p1 : p2;
+          return await concludeRound(roomId, { [winner]: 2 }, winner, `${pub.players[winner].pseudo} remporte le duel !`);
+        }
+      }
+      return { ok: true };
+    }
+  }
+
+  // JEU #14 : CLAVIER FOU
+  if (gid === 14) {
+    if (type === "PROGRESS" && cr.game.duelists.includes(uid)) {
+      await ref.child(`public/currentRound/game/progress/${uid}`).set(Number(payload.pct || 0));
+      return { ok: true };
+    }
+    if (type === "SUBMIT_TEXT" && cr.game.duelists.includes(uid)) {
+      const ok = normalizeStrictClavier(payload.text) === normalizeStrictClavier(cr.game.phrase);
+      if (ok) {
+        return await concludeRound(roomId, { [uid]: 2 }, uid, `${pub.players[uid].pseudo} a tout tapé sans faute !`);
+      }
+      return { ok: false, error: "Il reste une erreur de frappe !" };
+    }
+  }
+
+  // JEU #15 : LA BOMBE
+  if (gid === 15) {
+    const parts = cr.game.participants || [];
+    const holderUid = parts[cr.game.holderIndex || 0];
+    if (type === "PUMP" && uid === holderUid) {
+      const pumps = (cr.game.pumps || 0) + 1;
+      const threshold = (sec.game && sec.game.threshold) || 10;
+      if (pumps >= threshold) {
+        await ref.child("public/currentRound/game").update({ pumps, exploded: true });
+        const scores = {};
+        for (const p of parts) {
+          if (p === holderUid) {
+            scores[p] = (p === cr.activeUid) ? -2 : 0;
+          } else {
+            scores[p] = (p === cr.activeUid) ? 2 : 1;
+          }
+        }
+        return await concludeRound(roomId, scores, holderUid, `BOUM ! La bombe explose sur ${pub.players[holderUid].pseudo} !`);
+      }
+      await ref.child("public/currentRound/game").update({
+        pumps,
+        holderIndex: (cr.game.holderIndex + 1) % parts.length
+      });
+      return { ok: true, exploded: false };
+    }
+  }
+
+  return { ok: true };
+});
+
+// --- 6. TRANSITIONS & TIMEOUTS (APPELÉ PAR L'HÔTE) ---
+
+exports.advancePhase = onCall(async (req) => {
+  if (!req.auth) throw new HttpsError("unauthenticated", "Auth requise.");
+  const { roomId } = req.data || {};
+  const room = await loadRoom(roomId);
+  const pub = room.public;
+
+  if (pub.hostUid !== req.auth.uid) {
+    throw new HttpsError("permission-denied", "Réservé à l'Hôte.");
+  }
+
+  if (pub.phase === "BETTING") {
+    const updates = {
+      "public/phase": "PLAYING",
+      "public/currentRound/bettingOpen": false,
+      "public/currentRound/game/startedAt": Date.now(),
+      "public/updatedAt": Date.now()
+    };
+    await getRoomRef(roomId).update(updates);
+    return { ok: true, phase: "PLAYING" };
+  }
+
+  if (pub.phase === "PLAYING" && pub.currentRound) {
+    // Clôture sur timeout
+    const gid = pub.currentRound.gameId;
+    if (gid === 1) return await finishVerite(roomId);
+    if (gid === 2) return await finishPotes(roomId);
+    if (gid === 10 || gid === 11) return await finishMimeOrPictionary(roomId);
+    if ([3, 4, 5, 6, 7, 8, 9].includes(gid)) return await finishSolo(roomId, false, "Temps écoulé !");
+    return await concludeRound(roomId, {}, "TIMEOUT", "Temps écoulé !");
+  }
+
+  if (pub.phase === "ROUND_RESULT") {
+    // Si mode test 1 à 1 : retour direct au lobby !
+    if (pub.testMode) {
+      await getRoomRef(roomId).update({
+        "public/phase": "LOBBY",
+        "public/testMode": false,
+        "public/currentRound": null,
+        "public/updatedAt": Date.now()
+      });
+      return { ok: true, phase: "LOBBY" };
+    }
+    // Sinon : vérifier les roues en attente
+    if (pub.wheelQueue && pub.wheelQueue.length > 0) {
+      return await spinNextWheelInternal(roomId);
+    }
+    return await checkVictoryAndNextTurn(roomId);
+  }
+
+  if (pub.phase === "WHEELS") {
+    if (pub.testMode) {
+      await getRoomRef(roomId).update({
+        "public/phase": "LOBBY",
+        "public/testMode": false,
+        "public/activeWheel": null,
+        "public/wheelQueue": null,
+        "public/updatedAt": Date.now()
+      });
+      return { ok: true, phase: "LOBBY" };
+    }
+    if (pub.wheelQueue && pub.wheelQueue.length > 0) {
+      return await spinNextWheelInternal(roomId);
+    }
+    return await checkVictoryAndNextTurn(roomId);
+  }
+
+  return { ok: true };
+});
+
+// --- RÉSOLUTIONS DE SCORES, BOUCLIER, DOUBLE MISE, PARIS ---
+
+async function finishVerite(roomId) {
+  const room = await loadRoom(roomId);
+  const pub = room.public;
+  const cr = pub.currentRound;
+  const gSec = (room.secrets && room.secrets.round && room.secrets.round.game) || {};
+  const votes = gSec.votes || {};
+  const scores = {};
+
+  if (cr.is2P) {
+    if (!gSec.activeTruth) return await concludeRound(roomId, {}, "CANCEL", "Manche annulée (pas de choix).");
+    const oppUid = getOrderedPlayerIds(pub).find(u => u !== cr.activeUid);
+    if (votes[oppUid] === gSec.activeTruth) {
+      scores[oppUid] = 2;
+      return await concludeRound(roomId, scores, "CAUGHT", "Bluff démasqué !");
+    }
+    scores[cr.activeUid] = 2;
+    return await concludeRound(roomId, scores, "BLUFFED", "Bluff réussi !");
+  }
+
+  const vals = Object.values(votes);
+  const sincere = vals.filter(v => v === "SINCERE").length;
+  const bluff = vals.filter(v => v === "BLUFF").length;
+  if (sincere > bluff) {
+    scores[cr.activeUid] = 2;
+    Object.keys(votes).forEach(u => { if (votes[u] === "SINCERE") scores[u] = 1; });
+  } else if (bluff > sincere) {
+    Object.keys(votes).forEach(u => { if (votes[u] === "BLUFF") scores[u] = 1; });
+  } else {
+    scores[cr.activeUid] = 1;
+  }
+  return await concludeRound(roomId, scores, "DONE", `Sincère: ${sincere} · Bluff: ${bluff}`);
+}
+
+async function finishPotes(roomId) {
+  const room = await loadRoom(roomId);
+  const pub = room.public;
+  const cr = pub.currentRound;
+  const gSec = (room.secrets && room.secrets.round && room.secrets.round.game) || {};
+  const sol = gSec.solution;
+  const guesses = gSec.guesses || {};
+  const scores = {};
+  const correctUids = Object.keys(guesses).filter(u => guesses[u] === sol);
+
+  if (cr.is2P) {
+    if (correctUids.length === 1) {
+      scores[cr.activeUid] = 2;
+      scores[correctUids[0]] = 1;
+    }
+  } else {
+    const totalOthers = getOrderedPlayerIds(pub).length - 1;
+    if (correctUids.length > totalOthers / 2) scores[cr.activeUid] = 2;
+    correctUids.forEach(u => { scores[u] = 1; });
+  }
+  return await concludeRound(roomId, scores, "DONE", `${correctUids.length} bonne(s) réponse(s) !`);
+}
+
+async function finishMimeOrPictionary(roomId) {
+  const room = await loadRoom(roomId);
+  const pub = room.public;
+  const cr = pub.currentRound;
+  const gSec = (room.secrets && room.secrets.round && room.secrets.round.game) || {};
+  const foundOrder = gSec.foundOrder || [];
+  const scores = {};
+  const guessersCount = getOrderedPlayerIds(pub).length - 1;
+
+  if (cr.is2P) {
+    if (foundOrder.length === 1) {
+      scores[cr.activeUid] = 2;
+      scores[foundOrder[0]] = 2;
+    }
+  } else {
+    if (foundOrder.length > guessersCount / 2) scores[cr.activeUid] = 2;
+    foundOrder.forEach((u, idx) => { scores[u] = idx === 0 ? 2 : 1; });
+  }
+  return await concludeRound(roomId, scores, "DONE", `Le mot était : ${gSec.word}`);
+}
+
+async function finishSolo(roomId, success, summary) {
+  const room = await loadRoom(roomId);
+  const pub = room.public;
+  const cr = pub.currentRound;
+  const scores = {};
+
+  if (success) {
+    scores[cr.activeUid] = 2;
+  } else if (cr.is2P && [3, 6, 7, 8, 9].includes(cr.gameId)) {
+    const opp = getOrderedPlayerIds(pub).find(u => u !== cr.activeUid);
+    if (opp) scores[opp] = 1;
+  }
+  return await concludeRound(roomId, scores, success ? "SUCCESS" : "FAIL", summary);
+}
+
+async function concludeRound(roomId, roleScores, outcome, summary) {
+  const room = await loadRoom(roomId);
+  const pub = room.public;
+  const cr = pub.currentRound;
+  const bets = (room.secrets && room.secrets.round && room.secrets.round.bets) || {};
+  const playerIds = getOrderedPlayerIds(pub);
+
+  const deltas = {};
+  const updates = {};
+  const wheelQueue = [];
+
+  for (const uid of playerIds) {
+    const p = { ...pub.players[uid] };
+    let delta = roleScores[uid] || 0;
+
+    // Double Mise : +1 uniquement sur un gain positif de rôle
+    if (delta > 0 && p.doubleMise) {
+      delta += 1;
+      p.doubleMise = false;
+    }
+
+    // Résolution des paris (distincts du rôle, annulés si DRAW)
+    if (cr.roles[uid] === "bettor") {
+      if (p.brake) {
+        p.brake = false; // Consomme Coup de frein
+      } else if (bets[uid] && outcome !== "DRAW") {
+        const wonBet = bets[uid] === outcome;
+        if (wonBet && delta === 0) delta = 1;
+        else if (!wonBet && delta === 0) delta = -1;
+      }
+    }
+
+    // Bouclier : absorbe tout recul négatif effectivement applicable
+    if (delta < 0 && p.pos > 0 && p.shield) {
+      delta = 0;
+      p.shield = false;
+    }
+
+    const oldPos = p.pos;
+    p.pos = clamp(p.pos + delta, 0, 20);
+    deltas[uid] = p.pos - oldPos;
+
+    updates[`public/players/${uid}`] = p;
+
+    // File des roues spéciales si arrêt sur case spéciale (hors mode test)
+    if (!pub.testMode && p.pos !== oldPos) {
+      const specialType = LADDERS[p.color].special[p.pos];
+      if (specialType) {
+        wheelQueue.push({ uid, type: specialType, posAtQueue: p.pos, isRebound: false });
+      }
+    }
+  }
+
+  // Trier wheelQueue dans l'ordre du tour à partir du joueur actif
+  const activeIdx = playerIds.indexOf(cr.activeUid);
+  wheelQueue.sort((a, b) => {
+    const da = (playerIds.indexOf(a.uid) - activeIdx + playerIds.length) % playerIds.length;
+    const db = (playerIds.indexOf(b.uid) - activeIdx + playerIds.length) % playerIds.length;
+    return da - db;
+  });
+
+  updates["public/phase"] = "ROUND_RESULT";
+  updates["public/currentRound/result"] = { outcome, summary, deltas };
+  updates["public/wheelQueue"] = wheelQueue;
+  updates["public/updatedAt"] = Date.now();
+
+  await getRoomRef(roomId).update(updates);
+  return { ok: true, phase: "ROUND_RESULT", deltas, summary };
+}
+
+// --- 7. MINI-ROUES SPÉCIALES & REBONDS ---
+
+async function spinNextWheelInternal(roomId) {
+  const room = await loadRoom(roomId);
+  const pub = room.public;
+  const queue = [...(pub.wheelQueue || [])];
+  if (queue.length === 0) return await checkVictoryAndNextTurn(roomId);
+
+  const entry = queue.shift();
+  const p = pub.players[entry.uid];
+
+  // Annuler si le joueur a quitté sa case spéciale avant résolution
+  if (!entry.test && p.pos !== entry.posAtQueue) {
+    await getRoomRef(roomId).child("public/wheelQueue").set(queue);
+    return await spinNextWheelInternal(roomId);
+  }
+
+  const lastEffect = (pub.wheelHistory && pub.wheelHistory[entry.type]) || null;
+  let pool = WHEELS[entry.type].filter(e => {
+    if (entry.type === "bonus" && e.id === "shield" && p.shield) return false;
+    if (entry.type === "bonus" && e.id === "double" && p.doubleMise) return false;
+    return true;
+  });
+  const noRepeat = pool.filter(e => e.id !== lastEffect);
+  if (noRepeat.length > 0) pool = noRepeat;
+  const chosen = randItem(pool);
+
+  const updates = {
+    "public/phase": "WHEELS",
+    [`public/wheelHistory/${entry.type}`]: chosen.id,
+    "public/wheelQueue": queue,
+    "public/updatedAt": Date.now()
+  };
+
+  let detail = chosen.desc;
+  const playerIds = getOrderedPlayerIds(pub);
+
+  // Application immédiate des effets
+  if (chosen.id === "boost") {
+    const newPos = clamp(p.pos + 1);
+    updates[`public/players/${p.uid}/pos`] = newPos;
+    checkRebound(entry, p.color, newPos, queue);
+  } else if (chosen.id === "double") {
+    updates[`public/players/${p.uid}/doubleMise`] = true;
+  } else if (chosen.id === "shield") {
+    updates[`public/players/${p.uid}/shield`] = true;
+  } else if (chosen.id === "slip") {
+    if (p.pos > 0 && p.shield) {
+      updates[`public/players/${p.uid}/shield`] = false;
+      detail = "Bouclier brisé ! Glissade bloquée.";
+    } else {
+      const newPos = clamp(p.pos - 2);
+      updates[`public/players/${p.uid}/pos`] = newPos;
+      checkRebound(entry, p.color, newPos, queue);
+    }
+  } else if (chosen.id === "brake") {
+    if (p.shield) {
+      updates[`public/players/${p.uid}/shield`] = false;
+      detail = "Bouclier brisé ! Coup de frein annulé.";
+    } else {
+      updates[`public/players/${p.uid}/brake`] = true;
+    }
+  } else if (chosen.id === "poison") {
+    if (p.pos > 0 && p.shield) {
+      updates[`public/players/${p.uid}/shield`] = false;
+    } else {
+      updates[`public/players/${p.uid}/pos`] = clamp(p.pos - 1);
+    }
+    const others = playerIds.filter(u => u !== p.uid).map(u => pub.players[u]);
+    const minPos = Math.min(...others.map(o => o.pos));
+    const beneficiary = randItem(others.filter(o => o.pos === minPos));
+    updates[`public/players/${beneficiary.uid}/pos`] = clamp(beneficiary.pos + 1);
+    detail = `-1 pour ${p.pseudo}, +1 pour ${beneficiary.pseudo} !`;
+  } else if (chosen.id === "swap") {
+    const targetUid = randItem(playerIds.filter(u => u !== p.uid));
+    const tPos = pub.players[targetUid].pos;
+    updates[`public/players/${p.uid}/pos`] = tPos;
+    updates[`public/players/${targetUid}/pos`] = p.pos;
+    detail = `${p.pseudo} échange sa place avec ${pub.players[targetUid].pseudo} !`;
+  } else if (chosen.id === "elevator") {
+    for (const u of playerIds) {
+      const np = clamp(pub.players[u].pos + 1);
+      updates[`public/players/${u}/pos`] = np;
+      if (u === p.uid) checkRebound(entry, p.color, np, queue);
+    }
+  } else if (chosen.id === "quake") {
+    for (const u of playerIds) {
+      if (u === p.uid) continue;
+      const op = pub.players[u];
+      if (op.pos > 0 && op.shield) updates[`public/players/${u}/shield`] = false;
+      else updates[`public/players/${u}/pos`] = clamp(op.pos - 1);
+    }
+  } else if (chosen.id === "pickpocket") {
+    const others = playerIds.filter(u => u !== p.uid).map(u => pub.players[u]);
+    const maxPos = Math.max(...others.map(o => o.pos));
+    const newPos = clamp(p.pos + 1);
+    updates[`public/players/${p.uid}/pos`] = newPos;
+    if (p.pos <= maxPos) {
+      const target = randItem(others.filter(o => o.pos === maxPos));
+      if (target.pos > 0 && target.shield) updates[`public/players/${target.uid}/shield`] = false;
+      else updates[`public/players/${target.uid}/pos`] = clamp(target.pos - 1);
+      detail = `${p.pseudo} vole 1 échelon à ${target.pseudo} !`;
+    }
+  } else if (chosen.id === "coinflip") {
+    const win = Math.random() < 0.5;
+    if (win) {
+      const np = clamp(p.pos + 2);
+      updates[`public/players/${p.uid}/pos`] = np;
+      detail = "PILE ! +2 échelons !";
+      checkRebound(entry, p.color, np, queue);
+    } else if (p.pos > 0 && p.shield) {
+      updates[`public/players/${p.uid}/shield`] = false;
+      detail = "FACE ! Mais le Bouclier absorbe le -2 !";
+    } else {
+      const np = clamp(p.pos - 2);
+      updates[`public/players/${p.uid}/pos`] = np;
+      detail = "FACE ! -2 échelons !";
+      checkRebound(entry, p.color, np, queue);
+    }
+  } else if (chosen.id === "bonusturn") {
+    const bq = [...(pub.bonusTurnQueue || []), p.uid];
+    updates["public/bonusTurnQueue"] = bq;
+  }
+
+  updates["public/wheelQueue"] = queue;
+  updates["public/activeWheel"] = {
+    uid: p.uid,
+    pseudo: p.pseudo,
+    type: entry.type,
+    effect: chosen,
+    detail
+  };
+
+  await getRoomRef(roomId).update(updates);
+  return { ok: true, phase: "WHEELS", effect: chosen };
+}
+
+function checkRebound(entry, color, newPos, queue) {
+  if (entry.isRebound || entry.test) return;
+  const spec = LADDERS[color].special[newPos];
+  if (spec) {
+    queue.unshift({ uid: entry.uid, type: spec, posAtQueue: newPos, isRebound: true });
+  }
+}
+
+// --- 8. VICTOIRE & TOUR SUIVANT (INCLUANT BONUS TURN FIFO) ---
+
+async function checkVictoryAndNextTurn(roomId) {
+  const room = await loadRoom(roomId);
+  const pub = room.public;
+  const playerIds = getOrderedPlayerIds(pub);
+
+  const winners = playerIds.filter(u => pub.players[u].pos >= 20);
+  if (winners.length > 0) {
+    await getRoomRef(roomId).update({
+      "public/phase": "VICTORY",
+      "public/winners": winners,
+      "public/activeWheel": null,
+      "public/updatedAt": Date.now()
+    });
+    return { ok: true, phase: "VICTORY", winners };
+  }
+
+  // Calcul du prochain joueur actif (rotation ordinaire + bonusTurnQueue FIFO en fin de cycle)
+  let nextTurnIndex = (pub.turnIndex || 0) + 1;
+  let bonusQueue = [...(pub.bonusTurnQueue || [])];
+  let nextActiveUid;
+
+  if (nextTurnIndex >= playerIds.length) {
+    if (bonusQueue.length > 0) {
+      nextActiveUid = bonusQueue.shift();
+      nextTurnIndex = playerIds.length; // Reste en phase bonus jusqu'à vidage
+    } else {
+      nextTurnIndex = 0;
+      nextActiveUid = playerIds[0];
+    }
+  } else {
+    nextActiveUid = playerIds[nextTurnIndex];
+  }
+
+  const bag = (room.secrets && room.secrets.gameBag) || Object.keys(MINIGAMES).map(Number);
+  const { choices, nextBag } = drawTwoGames(bag);
+  const nextRoundNumber = (pub.roundNumber || 0) + 1;
+
+  await getRoomRef(roomId).update({
+    "public/phase": "CHOOSE_GAME",
+    "public/turnIndex": nextTurnIndex,
+    "public/bonusTurnQueue": bonusQueue,
+    "public/roundNumber": nextRoundNumber,
+    "public/activeWheel": null,
+    "public/currentRound": {
+      roundId: `r${nextRoundNumber}_${Date.now()}`,
+      activeUid: nextActiveUid,
+      choices,
+      deadline: Date.now() + 10000
+    },
+    "secrets/gameBag": nextBag,
+    "public/updatedAt": Date.now()
+  });
+
+  return { ok: true, phase: "CHOOSE_GAME", nextActiveUid };
+}
