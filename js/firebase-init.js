@@ -7,15 +7,14 @@ import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gsta
 import { getDatabase, ref, onValue, off } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
 import { getFunctions, httpsCallable } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-functions.js";
 
-// REMPLACE PAR TA CONFIG FIREBASE WEB APP
 const firebaseConfig = {
-  apiKey: "REMPLACE_MOI",
-  authDomain: "REMPLACE_MOI.firebaseapp.com",
-  databaseURL: "https://REMPLACE_MOI-default-rtdb.europe-west1.firebasedatabase.app",
-  projectId: "REMPLACE_MOI",
-  storageBucket: "REMPLACE_MOI.appspot.com",
-  messagingSenderId: "000000000000",
-  appId: "1:000000000000:web:000000000000"
+  apiKey: "AIzaSyB7KWdS9XXVuCwLHcWh-UkO_kHPywvPGIQ",
+  authDomain: "party-time-5b9e3.firebaseapp.com",
+  databaseURL: "https://party-time-5b9e3-default-rtdb.europe-west1.firebasedatabase.app",
+  projectId: "party-time-5b9e3",
+  storageBucket: "party-time-5b9e3.firebasestorage.app",
+  messagingSenderId: "83984200528",
+  appId: "1:83984200528:web:697cf2dbdd4ad98344f255"
 };
 
 const app = initializeApp(firebaseConfig);
