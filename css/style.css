@@ -723,3 +723,108 @@ canvas.game-canvas {
   height: 48px;
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
 }
+/* --- OPTIMISATION HAUTEUR LOBBY SUR TABLETTE (PAYSAGE) --- */
+@media (min-width: 768px) and (max-height: 920px) {
+  .lobby-grid {
+    gap: 12px;
+    align-items: stretch;
+  }
+
+  .lobby-grid > .card {
+    padding: 12px 16px;
+  }
+
+  /* Colonne gauche (QR + joueurs) resserrée pour suivre la hauteur */
+  .lobby-grid > .card:first-child img[src*="logo-title"] {
+    max-width: 210px !important;
+    margin-bottom: 4px !important;
+  }
+
+  .lobby-grid > .card:first-child .qr-box {
+    margin: 6px auto;
+    padding: 6px;
+    width: fit-content;
+  }
+
+  .lobby-grid > .card:first-child .qr-box img,
+  .lobby-grid > .card:first-child .qr-box canvas {
+    width: 140px !important;
+    height: 140px !important;
+  }
+
+  .lobby-grid > .card:first-child h3 {
+    margin-top: 8px !important;
+    font-size: 0.95rem;
+  }
+
+  .lobby-grid > .card:first-child .players-list {
+    max-height: 20vh;
+    overflow-y: auto;
+    margin-top: 6px;
+  }
+
+  .lobby-grid > .card:first-child #btn-start-full {
+    margin-top: 10px !important;
+    padding: 10px 14px;
+  }
+
+  /* Colonne droite (3 roues + grille 5x3 complète sans défilement) */
+  .lobby-grid > .card:last-child h2 {
+    font-size: 1.25rem;
+    line-height: 1.15;
+    margin: 0;
+  }
+
+  .lobby-grid > .card:last-child > p {
+    font-size: 0.78rem !important;
+    line-height: 1.25;
+    margin: 4px 0 8px !important;
+  }
+
+  .wheel-test-row {
+    gap: 8px;
+    margin: 0 0 8px;
+  }
+
+  .wheel-test-row .test-wheel-btn {
+    padding: 7px 10px;
+    font-size: 0.82rem;
+    line-height: 1.15;
+  }
+
+  .test-grid {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 8px;
+    max-height: none;
+    overflow: visible;
+  }
+
+  .test-card {
+    padding: 6px 5px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 4px;
+  }
+
+  .test-card img {
+    height: clamp(60px, 14.5vh, 116px);
+    width: auto;
+    max-width: 100%;
+    aspect-ratio: 1 / 1;
+    object-fit: cover;
+    display: block;
+    margin: 0 auto;
+    border-radius: 10px;
+  }
+
+  .test-card span {
+    font-size: clamp(0.64rem, 0.88vw, 0.74rem);
+    line-height: 1.12;
+    text-align: center;
+    display: block;
+    width: 100%;
+  }
+}
