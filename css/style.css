@@ -1393,3 +1393,185 @@ canvas.game-canvas {
   font-size: 0.95rem;
   color: var(--accent);
 }
+/* --- #13 PIERRE-FEUILLE-CISEAUX (TV + MOBILE) --- */
+.pfc-pick-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.pfc-pick-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 12px 10px;
+  border-radius: 16px;
+  border: 2px solid rgba(56, 189, 248, 0.45);
+  background: rgba(15, 23, 42, 0.78);
+  color: var(--text);
+  font-family: var(--font-title);
+  font-size: 0.95rem;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: transform 0.12s ease, border-color 0.15s ease;
+}
+
+.pfc-pick-btn:hover:not(:disabled),
+.pfc-pick-btn:active:not(:disabled) {
+  border-color: var(--accent);
+  transform: scale(1.03);
+}
+
+.pfc-pick-btn img {
+  width: 48px;
+  height: 48px;
+  object-fit: contain;
+}
+
+.pfc-scoreboard {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin: 8px auto 14px;
+}
+
+.pfc-player-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.78);
+  border: 2px solid rgba(255, 255, 255, 0.18);
+  font-family: var(--font-title);
+  font-size: 1rem;
+}
+
+.pfc-player-pill.is-ready {
+  border-color: #22c55e;
+  box-shadow: 0 0 12px rgba(34, 197, 94, 0.4);
+}
+
+.pfc-player-pill.is-winner {
+  border-color: #facc15;
+  color: #fef08a;
+  box-shadow: 0 0 16px rgba(250, 204, 21, 0.55);
+}
+
+.pfc-vs {
+  font-family: var(--font-title);
+  font-size: 1.25rem;
+  color: var(--accent);
+}
+
+.pfc-arena-clash {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: clamp(14px, 4vw, 34px);
+  margin: 12px auto 14px;
+}
+
+.pfc-hand-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: clamp(110px, 24vw, 155px);
+  padding: 12px 10px;
+  border-radius: 18px;
+  background: rgba(15, 23, 42, 0.78);
+  border: 3px solid rgba(255, 255, 255, 0.18);
+}
+
+.pfc-hand-card.is-winner {
+  border-color: #22c55e;
+  box-shadow: 0 0 22px rgba(34, 197, 94, 0.55);
+  transform: scale(1.06);
+}
+
+.pfc-hand-card.is-loser {
+  opacity: 0.55;
+  border-color: rgba(255, 77, 109, 0.65);
+}
+
+.pfc-hand-card.is-draw {
+  border-color: #facc15;
+}
+
+.pfc-hand-card img {
+  width: clamp(72px, 16vw, 110px);
+  height: clamp(72px, 16vw, 110px);
+  object-fit: contain;
+  pointer-events: none;
+}
+
+.pfc-hand-card.is-right img {
+  transform: scaleX(-1);
+}
+
+.pfc-hand-mystery {
+  width: clamp(72px, 16vw, 110px);
+  height: clamp(72px, 16vw, 110px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 2.6rem;
+  font-family: var(--font-title);
+  color: var(--accent-2);
+}
+
+.pfc-moves-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.pfc-move-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 12px 6px;
+  border-radius: 16px;
+  border: 3px solid rgba(255, 255, 255, 0.2);
+  background: rgba(15, 23, 42, 0.85);
+  color: #fff;
+  font-family: var(--font-title);
+  font-size: 0.9rem;
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: transform 0.1s ease, border-color 0.15s ease, opacity 0.15s ease;
+}
+
+.pfc-move-btn img {
+  width: min(74px, 19vw);
+  height: min(74px, 19vw);
+  object-fit: contain;
+  pointer-events: none;
+  -webkit-user-drag: none;
+}
+
+.pfc-move-btn:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.pfc-move-btn.is-selected {
+  border-color: #22c55e;
+  box-shadow: 0 0 18px rgba(34, 197, 94, 0.65);
+  background: rgba(34, 197, 94, 0.18);
+}
+
+.pfc-move-btn:disabled:not(.is-selected) {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
