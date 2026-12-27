@@ -52,34 +52,72 @@ function normalizeLoose(str) {
   return String(str || "")
     .toLowerCase()
     .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
-    .replace(/^(le |la |les |l'|un |une |des )/i, "")
-    .replace(/[^a-z0-9]/g, "")
-    .trim();
+    .replace(/[’‘`]/g, "'")
+    .trim()
+    .replace(/^(?:(?:le|la|les|un|une|des)\s+|l'\s*)+/i, "")
+    .replace(/[^a-z0-9]/g, "");
 }
 
-function levenshtein(a, b) {
+function damerauLevenshtein(a, b) {
   const m = a.length, n = b.length;
   const dp = Array.from({ length: m + 1 }, () => Array(n + 1).fill(0));
   for (let i = 0; i <= m; i++) dp[i][0] = i;
   for (let j = 0; j <= n; j++) dp[0][j] = j;
   for (let i = 1; i <= m; i++) {
     for (let j = 1; j <= n; j++) {
-      dp[i][j] = a[i - 1] === b[j - 1]
-        ? dp[i - 1][j - 1]
-        : 1 + Math.min(dp[i - 1][j], dp[i][j - 1], dp[i - 1][j - 1]);
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[i][j] = Math.min(
+        dp[i - 1][j] + 1,
+        dp[i][j - 1] + 1,
+        dp[i - 1][j - 1] + cost
+      );
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        dp[i][j] = Math.min(dp[i][j], dp[i - 2][j - 2] + 1);
+      }
     }
   }
   return dp[m][n];
 }
 
+function toPhoneticFr(norm) {
+  return String(norm || "")
+    .replace(/ph/g, "f")
+    .replace(/qu/g, "k")
+    .replace(/eau/g, "o")
+    .replace(/au/g, "o")
+    .replace(/ch/g, "sh")
+    .replace(/c(?=[eiy])/g, "s")
+    .replace(/c/g, "k")
+    .replace(/g(?=[eiy])/g, "j")
+    .replace(/y/g, "i")
+    .replace(/z/g, "s")
+    .replace(/h/g, "")
+    .replace(/ai|ei/g, "e")
+    .replace(/(.)\1+/g, "$1")
+    .replace(/(.)s$/, "$1")
+    .replace(/([a-z]{3,})e$/, "$1");
+}
+
 function isLooseMatch(input, targets) {
   const norm = normalizeLoose(input);
   if (!norm) return false;
+  const pn = toPhoneticFr(norm);
   const list = Array.isArray(targets) ? targets : [targets];
   return list.some(t => {
     const nt = normalizeLoose(t);
+    if (!nt) return false;
     if (norm === nt) return true;
-    return nt.length >= 4 && levenshtein(norm, nt) <= 1;
+    if (nt.length <= 3 || /^\d+$/.test(nt)) return false;
+
+    const maxNormDist = nt.length <= 6 ? 1 : (nt.length <= 9 ? 2 : 3);
+    if (damerauLevenshtein(norm, nt) <= maxNormDist) return true;
+
+    const pt = toPhoneticFr(nt);
+    if (pt.length >= 3 && pn.length >= 3) {
+      if (pn === pt) return true;
+      if (nt.length >= 5 && damerauLevenshtein(pn, pt) <= 1) return true;
+    }
+    return false;
   });
 }
 
@@ -473,6 +511,7 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
     gamePublic.foundCount = 0;
     gameSecret.word = word;
     gameSecret.attempts = {};
+    gameSecret.lastGuessAt = {};
     gameSecret.foundOrder = [];
     privateWrites[activeUid] = { secretWord: word };
   } else if (gameId === 11) {
@@ -481,6 +520,7 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
     gamePublic.foundCount = 0;
     gameSecret.word = word;
     gameSecret.attempts = {};
+    gameSecret.lastGuessAt = {};
     gameSecret.foundOrder = [];
     privateWrites[activeUid] = { secretWord: word };
   } else if (gameId === 12) {
@@ -897,28 +937,64 @@ exports.submitAction = onCall(async (req) => {
       return { ok: true };
     }
     if (type === "GUESS" && uid !== cr.activeUid) {
-      const attempts = (sec.game && sec.game.attempts && sec.game.attempts[uid]) || 0;
-      const foundOrder = (sec.game && sec.game.foundOrder) || [];
-      if (attempts >= 3 || foundOrder.includes(uid)) return { ok: false };
+      const text = String((payload && payload.text) || "").trim();
+      if (!text) return { ok: false, reason: "EMPTY" };
 
-      const correct = isLooseMatch(payload.text, sec.game.word);
-      await ref.child(`secrets/round/game/attempts/${uid}`).set(attempts + 1);
+      const now = Date.now();
+      // Anti double/triple envoi accidentel sur un seul clic (600 ms)
+      const lastGuessRef = ref.child(`secrets/round/game/lastGuessAt/${uid}`);
+      const lgTx = await lastGuessRef.transaction((cur) => {
+        if (cur === null) return now;
+        if (now - Number(cur) < 600) return;
+        return now;
+      }, undefined, false);
+      if (!lgTx.committed || lgTx.snapshot.val() !== now) {
+        return { ok: false, reason: "TOO_FAST" };
+      }
+
+      const existingFound = (sec.game && Array.isArray(sec.game.foundOrder)) ? sec.game.foundOrder : [];
+      if (existingFound.includes(uid)) {
+        return { ok: false, reason: "ALREADY_FOUND", attemptsLeft: 0 };
+      }
+
+      // Incrément atomique des essais (max 3)
+      const attRef = ref.child(`secrets/round/game/attempts/${uid}`);
+      const attTx = await attRef.transaction((cur) => {
+        const n = Number(cur || 0);
+        if (n >= 3) return;
+        return n + 1;
+      }, undefined, false);
+      if (!attTx.committed) {
+        return { ok: false, reason: "NO_ATTEMPTS_LEFT", attemptsLeft: 0 };
+      }
+      const newAttempts = Number(attTx.snapshot.val());
+
+      const correct = isLooseMatch(text, sec.game && sec.game.word);
 
       if (correct) {
-        foundOrder.push(uid);
-        await ref.child("secrets/round/game/foundOrder").set(foundOrder);
-        await ref.child("public/currentRound/game/foundCount").set(foundOrder.length);
+        const foRef = ref.child("secrets/round/game/foundOrder");
+        const foTx = await foRef.transaction((cur) => {
+          const list = Array.isArray(cur) ? [...cur] : [];
+          if (!list.includes(uid)) list.push(uid);
+          return list;
+        }, undefined, false);
+        const updatedFoundOrder = Array.isArray(foTx.snapshot.val()) ? foTx.snapshot.val() : [...existingFound, uid];
+        await ref.child("public/currentRound/game/foundCount").set(updatedFoundOrder.length);
       }
 
       // Vérifier si tous les devineurs ont trouvé ou épuisé leurs 3 essais
-      const guessers = getOrderedPlayerIds(pub).filter(u => u !== cr.activeUid);
-      const attSnap = await ref.child("secrets/round/game/attempts").get();
+      const [attSnap, foSnap] = await Promise.all([
+        ref.child("secrets/round/game/attempts").get(),
+        ref.child("secrets/round/game/foundOrder").get()
+      ]);
       const allAtt = attSnap.val() || {};
-      const allDone = guessers.every(g => foundOrder.includes(g) || (allAtt[g] || 0) >= 3);
+      const allFound = Array.isArray(foSnap.val()) ? foSnap.val() : [];
+      const guessers = getOrderedPlayerIds(pub).filter(u => u !== cr.activeUid);
+      const allDone = guessers.length > 0 && guessers.every(g => allFound.includes(g) || Number(allAtt[g] || 0) >= 3);
       if (allDone) {
         return await finishMimeOrPictionary(roomId);
       }
-      return { ok: true, correct, attemptsLeft: 3 - (attempts + 1) };
+      return { ok: true, correct, attemptsLeft: Math.max(0, 3 - newAttempts) };
     }
   }
 
