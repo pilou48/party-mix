@@ -28,6 +28,10 @@ const REFLEX_AUTO_GO_MS = 15000;    // Déclenchement auto du vert après 15 s
 const MEM_MEMORIZE_MS = 12000;      // Temps de mémorisation
 const MEM_REVEAL_MS = 6000;         // Durée par défaut de la révélation
 
+// --- Constantes Piège des Couleurs (Stroop) ---
+const STROOP_WAVE_DURATION_MS = 2000; // Durée du brouillage (2 s)
+const STROOP_WAVE_COOLDOWN_MS = 4000; // Cooldown après la fin du brouillage (4 s)
+
 let loopId = null;
 let memTimer = null;
 let memRevealTimer = null;
@@ -72,6 +76,21 @@ let reflexLocalStartMs = 0;
 let lastReflexTvGame = null;
 let lastReflexMobGame = null;
 
+// État dédié Piège des Couleurs (Stroop)
+let stroopWaveTimer = null;
+let stroopCooldownInterval = null;
+let stroopActiveTimer = null;
+let stroopSpecTimer = null;
+let stroopLastWaveAt = 0;
+let stroopClearedWaveAt = 0;
+let stroopActiveClearedWaveAt = 0;
+let stroopSpecClearedWaveAt = 0;
+let stroopLocalWaveUntil = 0;
+let stroopLocalCooldownUntil = 0;
+let stroopWavePending = false;
+let lastStroopTvGame = null;
+let lastStroopMobGame = null;
+
 function ensureServerTimeOffset() {
   if (offsetListenerStarted) return;
   offsetListenerStarted = true;
@@ -88,9 +107,21 @@ function clearMemoryTimers() {
   if (memCountdownInterval) { clearInterval(memCountdownInterval); memCountdownInterval = null; }
 }
 
+function clearStroopTvTimers() {
+  if (stroopWaveTimer) { clearTimeout(stroopWaveTimer); stroopWaveTimer = null; }
+}
+
+function clearStroopMobTimers() {
+  if (stroopCooldownInterval) { clearInterval(stroopCooldownInterval); stroopCooldownInterval = null; }
+  if (stroopActiveTimer) { clearTimeout(stroopActiveTimer); stroopActiveTimer = null; }
+  if (stroopSpecTimer) { clearTimeout(stroopSpecTimer); stroopSpecTimer = null; }
+}
+
 function stopLoops() {
   if (loopId) { cancelAnimationFrame(loopId); loopId = null; }
   clearMemoryTimers();
+  clearStroopTvTimers();
+  clearStroopMobTimers();
   if (flappyCountdownTimer) { clearInterval(flappyCountdownTimer); flappyCountdownTimer = null; }
   if (flappySabTimeout) { clearTimeout(flappySabTimeout); flappySabTimeout = null; }
   if (flappyLiveRef) { off(flappyLiveRef); flappyLiveRef = null; }
@@ -586,6 +617,157 @@ function buildMemoryRevealHtml(g, activeName, isMobile) {
   );
 }
 
+// --- Helpers #7 Piège des Couleurs (brouillage 2 s + cooldown 4 s + retrait auto) ---
+function applyStroopTvState(g, audio) {
+  const headerEl = document.getElementById("tv-stroop-header");
+  const wordEl = document.getElementById("tv-stroop-word");
+  const sabEl = document.getElementById("tv-stroop-sab");
+  if (!wordEl) return;
+
+  ensureServerTimeOffset();
+  const item = g.items ? g.items[g.index || 0] : null;
+  if (headerEl) {
+    headerEl.textContent = "#7 · PIÈGE DES COULEURS (" + ((g.index || 0) + 1) + "/5)";
+  }
+  wordEl.textContent = item ? item.word : "";
+  wordEl.style.color = item ? item.inkHex : "#fff";
+
+  const nowServer = Date.now() + serverTimeOffset;
+  const waveUntil = Number(g.waveUntil || 0);
+  const waveKey = Number(g.waveAt || waveUntil);
+  const blurred = waveUntil > 0 && nowServer < waveUntil && waveKey > stroopClearedWaveAt;
+
+  if (g.waveAt && Number(g.waveAt) > stroopLastWaveAt) {
+    stroopLastWaveAt = Number(g.waveAt);
+    if (blurred && audio && audio.playSfx && Math.abs(nowServer - stroopLastWaveAt) < 10000) {
+      audio.playSfx("flash");
+    }
+  }
+
+  if (stroopWaveTimer) { clearTimeout(stroopWaveTimer); stroopWaveTimer = null; }
+  if (blurred) {
+    wordEl.classList.add("wave-blur");
+    if (sabEl) {
+      sabEl.textContent = "🌊 BROUILLAGE DE " + (g.waveBy || "un pote") + " !";
+      sabEl.classList.remove("hidden");
+    }
+    const waitMs = Math.min(STROOP_WAVE_DURATION_MS + 100, Math.max(0, waveUntil - nowServer) + 30);
+    stroopWaveTimer = setTimeout(() => {
+      stroopWaveTimer = null;
+      stroopClearedWaveAt = Math.max(stroopClearedWaveAt, waveKey);
+      applyStroopTvState(lastStroopTvGame || {}, null);
+    }, waitMs);
+  } else {
+    wordEl.classList.remove("wave-blur");
+    if (sabEl) sabEl.classList.add("hidden");
+  }
+}
+
+function applyStroopActiveUi(g) {
+  const titleEl = document.getElementById("mob-stroop-title");
+  const sabEl = document.getElementById("mob-stroop-sab");
+  if (titleEl) {
+    titleEl.textContent = "Couleur de l'ENCRE (" + ((g.index || 0) + 1) + "/5)";
+  }
+  if (!sabEl) return;
+
+  ensureServerTimeOffset();
+  const nowServer = Date.now() + serverTimeOffset;
+  const waveUntil = Number(g.waveUntil || 0);
+  const waveKey = Number(g.waveAt || waveUntil);
+  const blurred = waveUntil > 0 && nowServer < waveUntil && waveKey > stroopActiveClearedWaveAt;
+
+  if (stroopActiveTimer) { clearTimeout(stroopActiveTimer); stroopActiveTimer = null; }
+  if (blurred) {
+    sabEl.classList.remove("hidden");
+    const waitMs = Math.min(STROOP_WAVE_DURATION_MS + 100, Math.max(0, waveUntil - nowServer) + 30);
+    stroopActiveTimer = setTimeout(() => {
+      stroopActiveTimer = null;
+      stroopActiveClearedWaveAt = Math.max(stroopActiveClearedWaveAt, waveKey);
+      applyStroopActiveUi(lastStroopMobGame || {});
+    }, waitMs);
+  } else {
+    sabEl.classList.add("hidden");
+  }
+}
+
+function applyStroopSpecUi(g, sabName) {
+  const sabEl = document.getElementById("mob-stroop-spec-sab");
+  if (!sabEl) return;
+
+  ensureServerTimeOffset();
+  const nowServer = Date.now() + serverTimeOffset;
+  const waveUntil = Number(g.waveUntil || 0);
+  const waveKey = Number(g.waveAt || waveUntil);
+  const blurred = waveUntil > 0 && nowServer < waveUntil && waveKey > stroopSpecClearedWaveAt;
+
+  if (stroopSpecTimer) { clearTimeout(stroopSpecTimer); stroopSpecTimer = null; }
+  if (blurred) {
+    sabEl.textContent = "🌊 " + (g.waveBy || sabName) + " brouille l'écran !";
+    sabEl.classList.remove("hidden");
+    const waitMs = Math.min(STROOP_WAVE_DURATION_MS + 100, Math.max(0, waveUntil - nowServer) + 30);
+    stroopSpecTimer = setTimeout(() => {
+      stroopSpecTimer = null;
+      stroopSpecClearedWaveAt = Math.max(stroopSpecClearedWaveAt, waveKey);
+      applyStroopSpecUi(lastStroopMobGame || {}, sabName);
+    }, waitMs);
+  } else {
+    sabEl.classList.add("hidden");
+  }
+}
+
+function updateStroopSabUi(g) {
+  const btn = document.getElementById("btn-stroop-wave");
+  const statusEl = document.getElementById("mob-stroop-sab-status");
+  if (!btn) return;
+
+  ensureServerTimeOffset();
+  const nowServer = Date.now() + serverTimeOffset;
+  const waveUntil = Math.max(Number(g.waveUntil || 0), stroopLocalWaveUntil);
+  const cdUntil = Math.max(Number(g.waveCooldownUntil || 0), stroopLocalCooldownUntil);
+
+  if (stroopWavePending) {
+    btn.disabled = true;
+    btn.textContent = "⏳ Envoi…";
+    if (statusEl) statusEl.textContent = "Activation du brouillage…";
+    return;
+  }
+
+  if (nowServer < waveUntil) {
+    const rem = Math.max(1, Math.ceil((waveUntil - nowServer) / 1000));
+    btn.disabled = true;
+    btn.textContent = "🌊 Brouillage actif (" + rem + " s)";
+    if (statusEl) statusEl.textContent = "Brouillage en cours sur la TV !";
+    ensureStroopCooldownLoop();
+  } else if (nowServer < cdUntil) {
+    const rem = Math.max(1, Math.ceil((cdUntil - nowServer) / 1000));
+    btn.disabled = true;
+    btn.textContent = "⏳ Recharge (" + rem + " s)";
+    if (statusEl) statusEl.textContent = "Un brouillage à la fois — attends la recharge…";
+    ensureStroopCooldownLoop();
+  } else {
+    btn.disabled = false;
+    btn.textContent = "🌊 BROUILLER (2 s)";
+    if (statusEl) statusEl.textContent = "Prêt ! Brouille la TV pendant 2 s (recharge 4 s).";
+    if (stroopCooldownInterval) {
+      clearInterval(stroopCooldownInterval);
+      stroopCooldownInterval = null;
+    }
+  }
+}
+
+function ensureStroopCooldownLoop() {
+  if (stroopCooldownInterval) return;
+  stroopCooldownInterval = setInterval(() => {
+    if (!document.getElementById("btn-stroop-wave")) {
+      clearInterval(stroopCooldownInterval);
+      stroopCooldownInterval = null;
+      return;
+    }
+    updateStroopSabUi(lastStroopMobGame || {});
+  }, 150);
+}
+
 // ==========================================
 // RENDU TV (HÔTE)
 // ==========================================
@@ -606,6 +788,9 @@ export function renderTv(container, state, { callFn, audio }) {
     lastReflexTvGame = null;
     memRevealFinishSent = false;
     memRevealSoundPlayed = false;
+    stroopLastWaveAt = 0;
+    stroopClearedWaveAt = 0;
+    lastStroopTvGame = null;
   }
 
   // #3 FLAPPY CLIMB — Miroir en direct 60 fps depuis /live/{roundId}
@@ -734,7 +919,6 @@ export function renderTv(container, state, { callFn, audio }) {
     const activeName = active && active.pseudo ? active.pseudo : "Joueur";
     const isReveal = g.step === "REVEAL" || g.step === "FINISHING";
 
-    // Phase de révélation colorée (6 s ou clic sur Continuer)
     if (isReveal) {
       if (memTimer) { clearTimeout(memTimer); memTimer = null; }
       if (document.getElementById("tv-mem-reveal")) return;
@@ -789,6 +973,7 @@ export function renderTv(container, state, { callFn, audio }) {
             if (b) b.disabled = false;
           });
       };
+
       const nextBtn = document.getElementById("btn-mem-next");
       if (nextBtn) {
         nextBtn.addEventListener("click", () => {
@@ -818,7 +1003,6 @@ export function renderTv(container, state, { callFn, audio }) {
       return;
     }
 
-    // Phase d'observation (12 s avec décompte visible)
     const showCards = g.step === "MEMORIZE" && Array.isArray(g.cards);
     if (showCards) {
       if (document.getElementById("tv-mem-memorize")) return;
@@ -860,7 +1044,6 @@ export function renderTv(container, state, { callFn, audio }) {
       return;
     }
 
-    // Phase de recherche (cartes retournées + cibles visibles)
     clearMemoryTimers();
     const targetsHtml = g.targets
       ? '<div style="display:flex;justify-content:center;gap:16px;margin:10px 0;">' +
@@ -918,18 +1101,23 @@ export function renderTv(container, state, { callFn, audio }) {
 
   // #7 PIÈGE DES COULEURS (STROOP)
   if (cr.gameId === 7) {
-    const item = g.items ? g.items[g.index || 0] : null;
-    const blurred = Date.now() < (g.waveUntil || 0);
+    lastStroopTvGame = g;
+    if (document.getElementById("tv-stroop-panel")) {
+      applyStroopTvState(g, audio);
+      return;
+    }
+
     container.innerHTML =
       '<div class="arena-tv" style="background-image:url(\'assets/minigames/bg-arcade-tv.webp\');">' +
-        '<div class="arena-panel">' +
-          '<div style="color:var(--accent-2);font-weight:700;">#7 · PIÈGE DES COULEURS (' + ((g.index || 0) + 1) + '/5)</div>' +
+        '<div id="tv-stroop-panel" class="arena-panel">' +
+          '<div id="tv-stroop-header" style="color:var(--accent-2);font-weight:700;">#7 · PIÈGE DES COULEURS (1/5)</div>' +
           '<p style="margin-top:6px;">' + (active ? active.pseudo : "") + ' : donne la <strong>COULEUR DE L\'ENCRE</strong> !</p>' +
-          '<div class="stroop-word ' + (blurred ? "wave-blur" : "") + '" style="color:' + (item ? item.inkHex : "#fff") + ';">' +
-            (item ? item.word : "") +
-          '</div>' +
+          '<div id="tv-stroop-sab" class="stroop-sab-banner hidden"></div>' +
+          '<div id="tv-stroop-word" class="stroop-word"></div>' +
         '</div>' +
       '</div>';
+
+    applyStroopTvState(g, audio);
     return;
   }
 
@@ -989,6 +1177,14 @@ export function renderMobile(container, state, { callFn, audio }) {
     reflexTriggerSent = false;
     reflexLocalStartMs = 0;
     lastReflexMobGame = null;
+    stroopLastWaveAt = 0;
+    stroopClearedWaveAt = 0;
+    stroopActiveClearedWaveAt = 0;
+    stroopSpecClearedWaveAt = 0;
+    stroopLocalWaveUntil = 0;
+    stroopLocalCooldownUntil = 0;
+    stroopWavePending = false;
+    lastStroopMobGame = null;
   }
 
   // --- #3 FLAPPY CLIMB ---
@@ -1401,7 +1597,6 @@ export function renderMobile(container, state, { callFn, audio }) {
     const activeName = activePlayer && activePlayer.pseudo ? activePlayer.pseudo : "Joueur";
     const isReveal = g.step === "REVEAL" || g.step === "FINISHING";
 
-    // Révélation visible sur TOUS les téléphones (actif + spectateurs)
     if (isReveal) {
       if (document.getElementById("mob-mem-reveal")) return;
       if (isActive && !memRevealSoundPlayed && audio && audio.playSfx) {
@@ -1495,7 +1690,14 @@ export function renderMobile(container, state, { callFn, audio }) {
 
   // --- #7 PIÈGE DES COULEURS (STROOP) ---
   if (cr.gameId === 7) {
+    lastStroopMobGame = g;
+
     if (isActive) {
+      if (document.getElementById("mob-stroop-active")) {
+        applyStroopActiveUi(g);
+        return;
+      }
+
       const btns = [
         { k: "red", label: "ROUGE", bg: "#e53e3e" },
         { k: "blue", label: "BLEU", bg: "#3182ce" },
@@ -1503,26 +1705,84 @@ export function renderMobile(container, state, { callFn, audio }) {
         { k: "yellow", label: "JAUNE", bg: "#ecc94b" }
       ];
       container.innerHTML =
-        '<div class="mobile-shell card" style="text-align:center;">' +
-          '<h2 style="font-family:var(--font-title);">Couleur de l\'ENCRE (' + ((g.index || 0) + 1) + '/5)</h2>' +
-          '<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:16px;">' +
-            btns.map(b => '<button class="btn stroop-btn" data-col="' + b.k + '" style="background:' + b.bg + ';color:#fff;padding:22px;">' + b.label + '</button>').join("") +
+        '<div id="mob-stroop-active" class="mobile-shell card" style="text-align:center;">' +
+          '<h2 id="mob-stroop-title" style="font-family:var(--font-title);">Couleur de l\'ENCRE (' + ((g.index || 0) + 1) + '/5)</h2>' +
+          '<div id="mob-stroop-sab" class="stroop-sab-badge hidden">🌊 Brouillage sur la TV !</div>' +
+          '<div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:14px;">' +
+            btns.map(b => '<button class="btn stroop-btn" data-col="' + b.k + '" style="background:' + b.bg + ';color:#fff;padding:22px;" type="button">' + b.label + '</button>').join("") +
           '</div>' +
         '</div>';
-      container.querySelectorAll(".stroop-btn").forEach(b => b.addEventListener("pointerdown", () => {
+
+      container.querySelectorAll(".stroop-btn").forEach(b => b.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
         audio.playSfx("click");
-        callFn("submitAction", { roomId: state.roomId, type: "ANSWER", payload: { color: b.dataset.col } });
+        callFn("submitAction", { roomId: state.roomId, type: "ANSWER", payload: { color: b.dataset.col } }).catch(() => {});
       }));
-    } else {
+
+      applyStroopActiveUi(g);
+    } else if (role === "saboteur") {
+      if (document.getElementById("btn-stroop-wave")) {
+        updateStroopSabUi(g);
+        return;
+      }
+
       container.innerHTML =
-        '<div class="mobile-shell card" style="text-align:center;">' +
-          '<h2 style="font-family:var(--font-title);color:var(--accent);">🌈 Vague de brouillage !</h2>' +
-          '<button id="btn-stroop-wave" class="btn btn-danger big-buzzer">🌊 BROUILLER</button>' +
+        '<div class="mobile-shell card" style="text-align:center;gap:12px;">' +
+          '<h2 style="font-family:var(--font-title);color:var(--accent);">😈 Tu es le Saboteur !</h2>' +
+          '<p id="mob-stroop-sab-status" style="color:var(--text-muted);font-size:0.92rem;margin:0;">Prêt ! Brouille la TV pendant 2 s (recharge 4 s).</p>' +
+          '<button id="btn-stroop-wave" class="btn btn-danger big-buzzer stroop-sab-btn" type="button">🌊 BROUILLER (2 s)</button>' +
         '</div>';
-      document.getElementById("btn-stroop-wave").addEventListener("click", () => {
-        audio.playSfx("flash");
-        callFn("submitAction", { roomId: state.roomId, type: "WAVE" });
+
+      const waveBtn = document.getElementById("btn-stroop-wave");
+      waveBtn.addEventListener("click", () => {
+        if (stroopWavePending) return;
+        ensureServerTimeOffset();
+        const nowServer = Date.now() + serverTimeOffset;
+        const latest = lastStroopMobGame || {};
+        const waveUntil = Math.max(Number(latest.waveUntil || 0), stroopLocalWaveUntil);
+        const cdUntil = Math.max(Number(latest.waveCooldownUntil || 0), stroopLocalCooldownUntil);
+        if (nowServer < waveUntil || nowServer < cdUntil) {
+          updateStroopSabUi(latest);
+          return;
+        }
+
+        stroopWavePending = true;
+        updateStroopSabUi(latest);
+        callFn("submitAction", { roomId: state.roomId, type: "WAVE" })
+          .then((res) => {
+            stroopWavePending = false;
+            if (res && res.ok) {
+              stroopLocalWaveUntil = Number(res.waveUntil || (Date.now() + serverTimeOffset + STROOP_WAVE_DURATION_MS));
+              stroopLocalCooldownUntil = Number(res.waveCooldownUntil || (stroopLocalWaveUntil + STROOP_WAVE_COOLDOWN_MS));
+              if (audio && audio.playSfx) audio.playSfx("flash");
+            }
+            updateStroopSabUi(lastStroopMobGame || {});
+          })
+          .catch(() => {
+            stroopWavePending = false;
+            updateStroopSabUi(lastStroopMobGame || {});
+          });
       });
+
+      updateStroopSabUi(g);
+    } else {
+      const sabUid = Object.keys(cr.roles || {}).find(u => cr.roles[u] === "saboteur");
+      const sabName = sabUid && state.pub.players[sabUid] ? state.pub.players[sabUid].pseudo : "le saboteur";
+      const activeName = activePlayer && activePlayer.pseudo ? activePlayer.pseudo : "le joueur";
+
+      if (document.getElementById("mob-stroop-spec")) {
+        applyStroopSpecUi(g, sabName);
+        return;
+      }
+
+      container.innerHTML =
+        '<div id="mob-stroop-spec" class="mobile-shell card" style="text-align:center;gap:10px;">' +
+          '<h2 style="font-family:var(--font-title);">🌈 Piège des Couleurs</h2>' +
+          '<p style="color:var(--text-muted);margin:0;">Regarde <strong>' + activeName + '</strong> sur la TV !<br/>Saboteur : <strong>' + sabName + '</strong></p>' +
+          '<div id="mob-stroop-spec-sab" class="stroop-sab-badge hidden"></div>' +
+        '</div>';
+
+      applyStroopSpecUi(g, sabName);
     }
     return;
   }
