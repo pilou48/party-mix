@@ -828,3 +828,143 @@ canvas.game-canvas {
     width: 100%;
   }
 }
+/* --- #5 MÉMOIRE 9 CARTES — RÉVÉLATION --- */
+.mem-reveal-verdict {
+  font-family: var(--font-title);
+  font-size: clamp(1.2rem, 2.4vw, 1.65rem);
+  margin: 6px 0 4px;
+}
+
+.mem-reveal-verdict.is-win {
+  color: #22c55e;
+}
+
+.mem-reveal-verdict.is-partial {
+  color: #facc15;
+}
+
+.mem-reveal-verdict.is-fail {
+  color: #ff4d6d;
+}
+
+.mem-reveal-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin: 10px auto;
+  width: 100%;
+  max-width: min(360px, 46vh);
+}
+
+.mem-reveal-grid-mob {
+  max-width: 280px;
+}
+
+.mem-card.mem-reveal-card {
+  position: relative;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 3px solid rgba(255, 255, 255, 0.14);
+  background: rgba(15, 18, 33, 0.7);
+  aspect-ratio: 1 / 1;
+  transition: transform 0.2s ease, opacity 0.2s ease;
+}
+
+.mem-card.mem-reveal-card img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.mem-reveal-badge {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.85rem;
+  font-weight: 800;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.65);
+}
+
+.mem-card.mem-reveal-hit {
+  border-color: #22c55e;
+  box-shadow: 0 0 18px rgba(34, 197, 94, 0.85);
+  transform: scale(1.04);
+  z-index: 2;
+}
+
+.mem-card.mem-reveal-hit .mem-reveal-badge {
+  background: #22c55e;
+  color: #052e16;
+}
+
+.mem-card.mem-reveal-miss {
+  border-color: #facc15;
+  box-shadow: 0 0 18px rgba(250, 204, 21, 0.85);
+  animation: memTargetPulse 0.85s ease-in-out infinite alternate;
+  z-index: 2;
+}
+
+.mem-card.mem-reveal-miss .mem-reveal-badge {
+  background: #facc15;
+  color: #422006;
+}
+
+.mem-card.mem-reveal-wrong {
+  border-color: #ff4d6d;
+  box-shadow: 0 0 16px rgba(255, 77, 109, 0.75);
+}
+
+.mem-card.mem-reveal-wrong img {
+  filter: saturate(0.55) brightness(0.8);
+}
+
+.mem-card.mem-reveal-wrong .mem-reveal-badge {
+  background: #ff4d6d;
+  color: #fff;
+}
+
+.mem-card.mem-reveal-neutral {
+  opacity: 0.34;
+  transform: scale(0.95);
+}
+
+.mem-card.mem-reveal-neutral img {
+  filter: grayscale(0.65);
+}
+
+@keyframes memTargetPulse {
+  from { transform: scale(1.0); box-shadow: 0 0 10px rgba(250, 204, 21, 0.6); }
+  to   { transform: scale(1.06); box-shadow: 0 0 22px rgba(250, 204, 21, 1); }
+}
+
+.mem-reveal-legend {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  font-size: 0.82rem;
+  color: var(--text-muted);
+  margin: 8px 0 10px;
+}
+
+.mem-reveal-legend span {
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.mem-reveal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  margin-top: 6px;
+}
