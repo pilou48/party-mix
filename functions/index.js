@@ -699,17 +699,46 @@ exports.submitAction = onCall(async (req) => {
 
   // JEU #5 : MÉMOIRE 9 CARTES
   if (gid === 5) {
-    if (type === "HIDE_CARDS" && uid === pub.hostUid) {
+    if (type === "HIDE_CARDS" && uid === pub.hostUid && cr.game.step === "MEMORIZE") {
       await ref.child("public/currentRound/game").update({ step: "GUESS", cards: null, deadline: Date.now() + 90000 });
       return { ok: true };
     }
-    if (type === "SUBMIT_MEMORY" && uid === cr.activeUid) {
-      const picks = Array.isArray(payload.indices) ? payload.indices.map(Number) : [];
+    if (type === "SUBMIT_MEMORY" && uid === cr.activeUid && cr.game.step === "GUESS") {
+      const rawPicks = Array.isArray(payload && payload.indices) ? payload.indices.map(Number) : [];
+      const picks = [...new Set(rawPicks.filter(i => Number.isInteger(i) && i >= 0 && i < 9))];
+      if (picks.length !== 2) return { ok: false };
+
       const deck = (sec.game && sec.game.deck) || [];
       const targets = (sec.game && sec.game.targets) || [];
       const pickedCards = picks.map(i => deck[i]);
-      const ok = picks.length === 2 && picks[0] !== picks[1] && targets.every(t => pickedCards.includes(t));
-      return await finishSolo(roomId, ok, ok ? "Mémoire d'éléphant !" : "Raté !");
+      const correctCount = targets.filter(t => pickedCards.includes(t)).length;
+      const ok = correctCount === 2;
+      const summary = ok
+        ? "Mémoire d'éléphant ! (2/2 trouvées)"
+        : correctCount === 1
+          ? "Presque ! (1/2 trouvée)"
+          : "Raté ! (0/2 trouvée)";
+      const revealDurationMs = 6000;
+      const now = Date.now();
+
+      await ref.child("secrets/round/game").update({
+        pendingSuccess: ok,
+        pendingSummary: summary
+      });
+      await ref.child("public/currentRound/game").update({
+        step: "REVEAL",
+        cards: deck,
+        picks,
+        targets,
+        correctCount,
+        revealSuccess: ok,
+        revealSummary: summary,
+        revealDeadline: now + revealDurationMs
+      });
+      return { ok: true, step: "REVEAL", correctCount };
+    }
+    if (type === "FINISH_REVEAL" && (uid === pub.hostUid || uid === cr.activeUid)) {
+      return await finishMemoryReveal(roomId);
     }
   }
 
@@ -969,7 +998,13 @@ exports.advancePhase = onCall(async (req) => {
     if (gid === 2) return await finishPotes(roomId);
     if (gid === 10 || gid === 11) return await finishMimeOrPictionary(roomId);
     if (gid === 4) return await finishReflex(roomId, false, "Temps écoulé !");
-    if ([3, 5, 6, 7, 8, 9].includes(gid)) return await finishSolo(roomId, false, "Temps écoulé !");
+    if (gid === 5) {
+      if (pub.currentRound.game && pub.currentRound.game.step === "REVEAL") {
+        return await finishMemoryReveal(roomId);
+      }
+      return await finishSolo(roomId, false, "Temps écoulé !");
+    }
+    if ([3, 6, 7, 8, 9].includes(gid)) return await finishSolo(roomId, false, "Temps écoulé !");
     return await concludeRound(roomId, {}, "TIMEOUT", "Temps écoulé !");
   }
 
@@ -1088,6 +1123,21 @@ async function finishMimeOrPictionary(roomId) {
     foundOrder.forEach((u, idx) => { scores[u] = idx === 0 ? 2 : 1; });
   }
   return await concludeRound(roomId, scores, "DONE", `Le mot était : ${gSec.word}`);
+}
+
+async function finishMemoryReveal(roomId) {
+  const ref = getRoomRef(roomId);
+  const tx = await ref.child("public/currentRound/game/step").transaction((cur) => {
+    if (cur !== "REVEAL") return; // annule si déjà clôturé
+    return "FINISHING";
+  });
+  if (!tx.committed) return { ok: true, alreadyFinishing: true };
+
+  const room = await loadRoom(roomId);
+  const gSec = (room.secrets && room.secrets.round && room.secrets.round.game) || {};
+  const ok = Boolean(gSec.pendingSuccess);
+  const summary = gSec.pendingSummary || (ok ? "Mémoire d'éléphant !" : "Raté !");
+  return await finishSolo(roomId, ok, summary);
 }
 
 async function finishSolo(roomId, success, summary) {
