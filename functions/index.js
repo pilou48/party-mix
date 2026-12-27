@@ -424,7 +424,7 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
   } else if (gameId === 4) {
     gamePublic.signal = "IDLE";
     gamePublic.lastFakeAt = 0;
-    gameSecret.greenAt = Date.now() + (canBet ? 5000 : 0) + randInt(3000, 6500);
+    // Le vert est déclenché par le saboteur (trapper), sinon auto au bout de 15 s
   } else if (gameId === 5) {
     const deck = [1, 2, 3, 4, 5, 6, 7, 8, 9].sort(() => Math.random() - 0.5);
     const targets = [deck[0], deck[1]];
@@ -632,26 +632,59 @@ exports.submitAction = onCall(async (req) => {
 
   // JEU #4 : RÉFLEXE ÉCLAIR
   if (gid === 4) {
+    const REFLEX_MAX_REACTION_MS = 800;   // Ajustable si besoin (compense la latence réseau)
+    const REFLEX_AUTO_GO_MIN_MS = 14500;  // Tolérance serveur pour le déclenchement auto à 15 s
+
     if (type === "FAKE_FLASH" && cr.roles[uid] === "trapper") {
+      if (cr.game.signal === "GO" || (sec.game && sec.game.greenAt)) return { ok: false };
       const now = Date.now();
       if (now - (cr.game.lastFakeAt || 0) < 1000) return { ok: false };
       await ref.child("public/currentRound/game").update({ signal: "ORANGE", lastFakeAt: now });
       return { ok: true };
     }
+
+    if (type === "TRIGGER_GO") {
+      if (cr.game.signal === "GO" || (sec.game && sec.game.greenAt)) {
+        return { ok: true, alreadyGo: true };
+      }
+      const now = Date.now();
+      const startedAt = Number(cr.game.startedAt || now);
+      const isTrapper = cr.roles[uid] === "trapper";
+      const isAutoAllowed =
+        Boolean(payload && payload.auto) &&
+        (isTrapper || uid === pub.hostUid) &&
+        (now - startedAt >= REFLEX_AUTO_GO_MIN_MS);
+
+      if (!isTrapper && !isAutoAllowed) {
+        return { ok: false };
+      }
+
+      await ref.child("secrets/round/game/greenAt").set(now);
+      await ref.child("public/currentRound/game").update({ signal: "GO", greenAt: now });
+      return { ok: true, goAt: now };
+    }
+
     if (type === "BUZZ" && uid === cr.activeUid) {
       const now = Date.now();
-      const greenAt = (sec.game && sec.game.greenAt) || now + 9999;
-      if (now < greenAt) {
-        // Faux départ
+      const greenAt = sec.game && sec.game.greenAt ? Number(sec.game.greenAt) : 0;
+      if (!greenAt || now < greenAt) {
+        // Faux départ : -1 actif, +1 saboteur
         const trapped = (now - (cr.game.lastFakeAt || 0)) <= 1200;
-        const trapperUid = Object.keys(cr.roles).find(u => cr.roles[u] === "trapper");
-        const scores = {};
-        if (trapped && trapperUid) scores[trapperUid] = 1;
-        return await concludeRound(roomId, scores, "FAIL", trapped ? "Piégé par le faux flash !" : "Faux départ !");
+        return await finishReflex(
+          roomId,
+          false,
+          trapped ? "Piégé par le faux flash !" : "Faux départ !"
+        );
       }
       const reaction = now - greenAt;
-      const success = reaction <= 450;
-      return await finishSolo(roomId, success, `Temps de réaction : ${reaction} ms`);
+      const success = reaction <= REFLEX_MAX_REACTION_MS;
+      return await finishReflex(
+        roomId,
+        success,
+        success
+          ? `Réflexe validé : ${reaction} ms !`
+          : `Trop lent : ${reaction} ms (max ${REFLEX_MAX_REACTION_MS} ms)`
+      );
     }
   }
 
@@ -926,7 +959,8 @@ exports.advancePhase = onCall(async (req) => {
     if (gid === 1) return await finishVerite(roomId);
     if (gid === 2) return await finishPotes(roomId);
     if (gid === 10 || gid === 11) return await finishMimeOrPictionary(roomId);
-    if ([3, 4, 5, 6, 7, 8, 9].includes(gid)) return await finishSolo(roomId, false, "Temps écoulé !");
+    if (gid === 4) return await finishReflex(roomId, false, "Temps écoulé !");
+    if ([3, 5, 6, 7, 8, 9].includes(gid)) return await finishSolo(roomId, false, "Temps écoulé !");
     return await concludeRound(roomId, {}, "TIMEOUT", "Temps écoulé !");
   }
 
@@ -1058,6 +1092,22 @@ async function finishSolo(roomId, success, summary) {
   } else if (cr.is2P && [3, 6, 7, 8, 9].includes(cr.gameId)) {
     const opp = getOrderedPlayerIds(pub).find(u => u !== cr.activeUid);
     if (opp) scores[opp] = 1;
+  }
+  return await concludeRound(roomId, scores, success ? "SUCCESS" : "FAIL", summary);
+}
+
+async function finishReflex(roomId, success, summary) {
+  const room = await loadRoom(roomId);
+  const pub = room.public;
+  const cr = pub.currentRound;
+  const scores = {};
+
+  if (success) {
+    scores[cr.activeUid] = 2;
+  } else {
+    scores[cr.activeUid] = -1;
+    const trapperUid = Object.keys(cr.roles || {}).find(u => cr.roles[u] === "trapper");
+    if (trapperUid) scores[trapperUid] = 1;
   }
   return await concludeRound(roomId, scores, success ? "SUCCESS" : "FAIL", summary);
 }
