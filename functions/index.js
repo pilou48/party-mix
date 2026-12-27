@@ -992,7 +992,8 @@ exports.submitAction = onCall(async (req) => {
       const guessers = getOrderedPlayerIds(pub).filter(u => u !== cr.activeUid);
       const allDone = guessers.length > 0 && guessers.every(g => allFound.includes(g) || Number(allAtt[g] || 0) >= 3);
       if (allDone) {
-        return await finishMimeOrPictionary(roomId);
+const result = await finishMimeOrPictionary(roomId);
+        return { ...result, correct, attemptsLeft: Math.max(0, 3 - newAttempts) };
       }
       return { ok: true, correct, attemptsLeft: Math.max(0, 3 - newAttempts) };
     }
