@@ -1,11 +1,11 @@
 /**
- * SBEUL PARTY — Écran Hôte (TV / PC)
+ * SBEUL PARTY — Écran Hôte (TV / PC / Tablette)
  */
 
 import { callFn, showToast } from "./firebase-init.js";
 import { audio } from "./audio.js";
 import * as cat1 from "./minigames/cat1-social.js";
-import * as cat2 from "./minigames/cat2-solo.js";
+import * as cat2 from "./minigames/cat2-solo.js?v=4";
 import * as cat3 from "./minigames/cat3-collectif.js";
 import * as cat4 from "./minigames/cat4-duels.js";
 
@@ -27,8 +27,125 @@ const MINIGAME_LIST = [
   { id: 15, name: "15. La Bombe",               thumb: "thumb-15.webp" }
 ];
 
+const ICON_FS_ENTER =
+  '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">' +
+    '<path d="M8 3H5a2 2 0 0 0-2 2v3" />' +
+    '<path d="M21 8V5a2 2 0 0 0-2-2h-3" />' +
+    '<path d="M3 16v3a2 2 0 0 0 2 2h3" />' +
+    '<path d="M16 21h3a2 2 0 0 0 2-2v-3" />' +
+  '</svg>';
+
+const ICON_FS_EXIT =
+  '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">' +
+    '<path d="M9 3v4a2 2 0 0 1-2 2H3" />' +
+    '<path d="M15 3v4a2 2 0 0 0 2 2h4" />' +
+    '<path d="M9 21v-4a2 2 0 0 0-2-2H3" />' +
+    '<path d="M15 21v-4a2 2 0 0 1 2-2h4" />' +
+  '</svg>';
+
 let phaseTimer = null;
 let lastPhaseKey = null;
+let fsListenerBound = false;
+
+function isFullscreenActive() {
+  return Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+}
+
+function updateFullscreenButton() {
+  const btn = document.getElementById("btn-fullscreen");
+  if (!btn) return;
+  const active = isFullscreenActive();
+  btn.innerHTML = active ? ICON_FS_EXIT : ICON_FS_ENTER;
+  btn.title = active ? "Quitter le plein écran" : "Plein écran";
+  btn.setAttribute("aria-label", btn.title);
+  btn.classList.toggle("is-active", active);
+}
+
+function toggleFullscreen() {
+  const doc = document;
+  const el = doc.documentElement;
+
+  if (!isFullscreenActive()) {
+    if (doc.fullscreenEnabled === false && doc.webkitFullscreenEnabled === false) {
+      showToast("Plein écran bloqué : utilise « Ajouter à l'écran d'accueil ».");
+      return;
+    }
+
+    if (typeof el.requestFullscreen === "function") {
+      try {
+        const p = el.requestFullscreen({ navigationUI: "hide" });
+        if (p && typeof p.catch === "function") {
+          p.catch(() => {
+            el.requestFullscreen().catch(() => {
+              showToast("Plein écran indisponible sur ce navigateur.");
+            });
+          });
+        }
+      } catch (_) {
+        try {
+          const p2 = el.requestFullscreen();
+          if (p2 && typeof p2.catch === "function") p2.catch(() => {});
+        } catch (__) {
+          showToast("Plein écran indisponible sur ce navigateur.");
+        }
+      }
+    } else if (typeof el.webkitRequestFullscreen === "function") {
+      try {
+        el.webkitRequestFullscreen();
+      } catch (_) {
+        showToast("Plein écran indisponible sur ce navigateur.");
+      }
+    } else {
+      showToast("Plein écran non supporté : utilise « Ajouter à l'écran d'accueil ».");
+    }
+  } else {
+    if (typeof doc.exitFullscreen === "function") {
+      try {
+        const p = doc.exitFullscreen();
+        if (p && typeof p.catch === "function") p.catch(() => {});
+      } catch (_) {}
+    } else if (typeof doc.webkitExitFullscreen === "function") {
+      try { doc.webkitExitFullscreen(); } catch (_) {}
+    }
+  }
+}
+
+function ensureFullscreenButton(container) {
+  if (!fsListenerBound) {
+    fsListenerBound = true;
+    document.addEventListener("fullscreenchange", updateFullscreenButton);
+    document.addEventListener("webkitfullscreenchange", updateFullscreenButton);
+  }
+
+  let btn = document.getElementById("btn-fullscreen");
+  if (!btn) {
+    btn = document.createElement("button");
+    btn.id = "btn-fullscreen";
+    btn.type = "button";
+    btn.addEventListener("click", () => {
+      toggleFullscreen();
+    });
+  }
+
+  // Place le bouton dans la barre du haut (à gauche du bouton Son / Lobby)
+  const hudButtons = Array.from(document.querySelectorAll("button")).filter(b => {
+    return b.id !== "btn-fullscreen" && (!container || !container.contains(b));
+  });
+  const anchor = hudButtons.find(b => /lobby/i.test(b.textContent || "")) || hudButtons[0];
+
+  if (anchor && anchor.parentElement && anchor.parentElement !== document.body) {
+    const parent = anchor.parentElement;
+    if (btn.parentElement !== parent) {
+      btn.className = "btn-fullscreen btn-fullscreen-hud";
+      parent.insertBefore(btn, parent.firstChild);
+    }
+  } else if (!btn.parentElement) {
+    btn.className = "btn-fullscreen btn-fullscreen-float";
+    document.body.appendChild(btn);
+  }
+
+  updateFullscreenButton();
+}
 
 function clearPhaseTimer() {
   if (phaseTimer) {
@@ -55,6 +172,8 @@ function getOrderedPlayers(pub) {
 }
 
 export function renderHost(container, state) {
+  ensureFullscreenButton(container);
+
   const pub = state.pub;
   const roundId = pub.currentRound && pub.currentRound.roundId ? pub.currentRound.roundId : "";
   const effectId = pub.activeWheel && pub.activeWheel.effect && pub.activeWheel.effect.id ? pub.activeWheel.effect.id : "";
