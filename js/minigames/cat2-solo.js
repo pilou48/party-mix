@@ -20,6 +20,9 @@ const FLAPPY_INTERVAL = 1.6;        // 1 obstacle toutes les 1.6 s
 const FLAPPY_TARGET = 10;           // 10 obstacles à franchir
 const FLAPPY_DEBUG_HITBOX = false;  // Passer à true pour afficher les hitboxes
 
+// --- Constantes Réflexe Éclair ---
+const REFLEX_FLASH_MS = 450;        // Durée d'affichage du faux flash orange
+
 let loopId = null;
 let memTimer = null;
 let memSelected = [];
@@ -39,14 +42,28 @@ let flappyTvSnap = null;
 let flappyTvSnapAt = 0;
 let flappyCurrent = null; // État local joueur actif (mob)
 
+// État dédié Réflexe Éclair
+let reflexLastFakeAt = 0;
+let reflexFakeUntil = 0;
+let reflexFlashTimer = null;
+let reflexGoPlayed = false;
+let reflexBuzzed = false;
+let reflexTrapCooldownUntil = 0;
+let reflexTrapCooldownTimer = null;
+let lastReflexTvGame = null;
+let lastReflexMobGame = null;
+
 function stopLoops() {
   if (loopId) { cancelAnimationFrame(loopId); loopId = null; }
   if (memTimer) { clearTimeout(memTimer); memTimer = null; }
   if (flappyCountdownTimer) { clearInterval(flappyCountdownTimer); flappyCountdownTimer = null; }
   if (flappySabTimeout) { clearTimeout(flappySabTimeout); flappySabTimeout = null; }
   if (flappyLiveRef) { off(flappyLiveRef); flappyLiveRef = null; }
+  if (reflexFlashTimer) { clearTimeout(reflexFlashTimer); reflexFlashTimer = null; }
+  if (reflexTrapCooldownTimer) { clearTimeout(reflexTrapCooldownTimer); reflexTrapCooldownTimer = null; }
   flappyTvSnap = null;
   flappyCurrent = null;
+  reflexFakeUntil = 0;
 }
 
 /**
@@ -127,9 +144,6 @@ function getFlappyAssets(pawnColor) {
   return { obs, pawn };
 }
 
-/**
- * Dimensions de rendu et rayon de hitbox du pion (partagés entre dessin et collision).
- */
 function getBirdMetrics(pawnColor) {
   const { pawn } = getFlappyAssets(pawnColor);
   const maxW = FLAPPY_BIRD_MAX_W * FLAPPY_W;
@@ -151,9 +165,6 @@ function getBirdMetrics(pawnColor) {
   return { img: pawn.img, crop: pawn.crop, drawW, drawH, r };
 }
 
-/**
- * Collision cercle vs rectangle en pixels exacts (plus juste sur les coins que rect-vs-rect).
- */
 function circleRectHit(cx, cy, r, rx, ry, rw, rh) {
   const nearX = Math.max(rx, Math.min(cx, rx + rw));
   const nearY = Math.max(ry, Math.min(cy, ry + rh));
@@ -168,21 +179,18 @@ function drawFlappyFrame(ctx, view, pawnColor, timeNow) {
   const { obs } = getFlappyAssets(pawnColor);
   const bird = getBirdMetrics(pawnColor);
 
-  // Fond ciel nocturne
   const grad = ctx.createLinearGradient(0, 0, 0, H);
   grad.addColorStop(0, "#121c3a");
   grad.addColorStop(1, "#203a60");
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, W, H);
 
-  // Lignes de défilement au sol
   ctx.fillStyle = "rgba(255, 255, 255, 0.08)";
   for (let i = 0; i < 6; i++) {
     const sx = (i * 90) - ((timeNow * 0.06) % 90);
     ctx.fillRect(sx, H - 14, 48, 5);
   }
 
-  // Obstacles (pile de PQ recadrée, répétée verticalement sans déformation)
   const pipes = view.pipes || [];
   const pw = FLAPPY_PIPE_W * W;
   const hasObs = obs.crop && obs.img.complete && obs.img.naturalWidth > 0;
@@ -198,7 +206,6 @@ function drawFlappyFrame(ctx, view, pawnColor, timeNow) {
       let tileH = pw * (obs.crop.sh / obs.crop.sw);
       if (!isFinite(tileH) || tileH < 12) tileH = pw;
 
-      // Tuyau haut (inversé verticalement, collé contre topH)
       if (topH > 0) {
         ctx.save();
         ctx.beginPath();
@@ -218,7 +225,6 @@ function drawFlappyFrame(ctx, view, pawnColor, timeNow) {
         ctx.restore();
       }
 
-      // Tuyau bas (droit, collé contre botY)
       if (botH > 0) {
         ctx.save();
         ctx.beginPath();
@@ -234,7 +240,6 @@ function drawFlappyFrame(ctx, view, pawnColor, timeNow) {
         ctx.restore();
       }
 
-      // Fin liseré de repère exact sur les lèvres de l'ouverture
       ctx.fillStyle = "rgba(255, 214, 102, 0.85)";
       if (topH >= 3) ctx.fillRect(px, topH - 3, pw, 3);
       if (botH >= 3) ctx.fillRect(px, botY, pw, 3);
@@ -259,7 +264,6 @@ function drawFlappyFrame(ctx, view, pawnColor, timeNow) {
     }
   }
 
-  // Pion du joueur actif (recadré, proportions conservées)
   const bx = FLAPPY_BIRD_X * W;
   const by = (view.y != null ? view.y : 0.45) * H;
   const tilt = Math.max(-0.40, Math.min(0.95, (view.vy || 0) * 1.0));
@@ -294,7 +298,6 @@ function drawFlappyFrame(ctx, view, pawnColor, timeNow) {
     ctx.stroke();
   }
 
-  // Sol & plafond discrets (limites de mort)
   ctx.fillStyle = "rgba(255, 159, 28, 0.7)";
   ctx.fillRect(0, 0, W, 4);
   ctx.fillRect(0, H - 4, W, 4);
@@ -321,6 +324,129 @@ function triggerFlappySabotage(boxId, bannerId, sab) {
   }, 1000);
 }
 
+// --- Helpers #4 Réflexe Éclair (synchro TV + Mobile + retour auto après 450 ms) ---
+function registerReflexSignal(g, audio, onExpire) {
+  const isGo = g.signal === "GO";
+  let triggeredNewFake = false;
+  let triggeredGo = false;
+
+  if (isGo) {
+    if (reflexFlashTimer) { clearTimeout(reflexFlashTimer); reflexFlashTimer = null; }
+    reflexFakeUntil = 0;
+    if (!reflexGoPlayed) {
+      reflexGoPlayed = true;
+      triggeredGo = true;
+    }
+  } else if (g.lastFakeAt && g.lastFakeAt > reflexLastFakeAt) {
+    reflexLastFakeAt = g.lastFakeAt;
+    if (Math.abs(Date.now() - g.lastFakeAt) < 10000) {
+      reflexFakeUntil = performance.now() + REFLEX_FLASH_MS;
+      triggeredNewFake = true;
+      if (reflexFlashTimer) clearTimeout(reflexFlashTimer);
+      reflexFlashTimer = setTimeout(() => {
+        reflexFlashTimer = null;
+        reflexFakeUntil = 0;
+        onExpire();
+      }, REFLEX_FLASH_MS + 10);
+    }
+  }
+
+  if (triggeredNewFake && audio && audio.playSfx) audio.playSfx("flash");
+  if (triggeredGo && audio && audio.playSfx) audio.playSfx("buzz");
+
+  const isOrange = !isGo && performance.now() < reflexFakeUntil;
+  return { isGo, isOrange, triggeredNewFake, triggeredGo };
+}
+
+function applyReflexTvState(g, audio) {
+  const panel = document.getElementById("tv-reflex-panel");
+  const img = document.getElementById("tv-reflex-img");
+  const status = document.getElementById("tv-reflex-status");
+  if (!panel || !img || !status) return;
+
+  const st = registerReflexSignal(g, audio, () => applyReflexTvState(lastReflexTvGame || {}, null));
+  panel.classList.remove("reflex-panel-idle", "reflex-panel-fake", "reflex-panel-go");
+
+  if (st.isGo) {
+    panel.classList.add("reflex-panel-go");
+    img.src = "assets/minigames/reflex-go.png";
+    status.style.color = "#22c55e";
+    status.textContent = "🟢 VERT ! BUZZ !";
+  } else if (st.isOrange) {
+    panel.classList.add("reflex-panel-fake");
+    img.src = "assets/minigames/reflex-fake.png";
+    status.style.color = "#ff9f1c";
+    status.textContent = "🟠 FAUX FLASH ! NE TOUCHE PAS !";
+  } else {
+    panel.classList.add("reflex-panel-idle");
+    img.src = "assets/minigames/reflex-idle.png";
+    status.style.color = "var(--text-muted)";
+    status.textContent = "Attention aux faux flashs orange du Piégeur…";
+  }
+}
+
+function applyReflexMobState(g, audio) {
+  const card = document.getElementById("mob-reflex-card");
+  const title = document.getElementById("mob-reflex-title");
+  const sub = document.getElementById("mob-reflex-sub");
+  const btn = document.getElementById("btn-reflex-buzz");
+  if (!card || !btn) return;
+
+  const st = registerReflexSignal(g, audio, () => applyReflexMobState(lastReflexMobGame || {}, null));
+  card.classList.remove("reflex-card-idle", "reflex-card-fake", "reflex-card-go");
+  btn.classList.remove("reflex-btn-idle", "reflex-btn-fake", "reflex-btn-go");
+
+  if (st.triggeredNewFake && navigator.vibrate) {
+    try { navigator.vibrate(80); } catch (_) {}
+  } else if (st.triggeredGo && navigator.vibrate) {
+    try { navigator.vibrate([40, 20, 40]); } catch (_) {}
+  }
+
+  if (st.isGo) {
+    card.classList.add("reflex-card-go");
+    btn.classList.add("reflex-btn-go");
+    if (title) title.textContent = "🟢 C'EST VERT !";
+    if (sub) sub.textContent = "Appuie tout de suite !";
+    btn.textContent = reflexBuzzed ? "⚡ BUZZ ENVOYÉ !" : "🟢 BUZZ !";
+  } else if (st.isOrange) {
+    card.classList.add("reflex-card-fake");
+    btn.classList.add("reflex-btn-fake");
+    if (title) title.textContent = "🟠 FAUX FLASH !";
+    if (sub) sub.textContent = "Sabotage ! Ne te laisse pas piéger !";
+    btn.textContent = reflexBuzzed ? "⚡ BUZZ ENVOYÉ !" : "🟠 PIÈGE ! ATTENDS !";
+  } else {
+    card.classList.add("reflex-card-idle");
+    btn.classList.add("reflex-btn-idle");
+    if (title) title.textContent = "Tiens-toi prêt…";
+    if (sub) sub.textContent = "Appuie UNIQUEMENT quand ça passe au VERT !";
+    btn.textContent = reflexBuzzed ? "⚡ BUZZ ENVOYÉ !" : "🔴 ATTENDS…";
+  }
+}
+
+function applyReflexSpecState(g, audio) {
+  const card = document.getElementById("mob-reflex-spec-card");
+  const title = document.getElementById("mob-reflex-spec-title");
+  const sub = document.getElementById("mob-reflex-spec-sub");
+  if (!card || !title || !sub) return;
+
+  const st = registerReflexSignal(g, audio, () => applyReflexSpecState(lastReflexMobGame || {}, null));
+  card.classList.remove("reflex-card-idle", "reflex-card-fake", "reflex-card-go");
+
+  if (st.isGo) {
+    card.classList.add("reflex-card-go");
+    title.textContent = "🟢 SIGNAL VERT !";
+    sub.textContent = "C'est maintenant !";
+  } else if (st.isOrange) {
+    card.classList.add("reflex-card-fake");
+    title.textContent = "🟠 FAUX FLASH !";
+    sub.textContent = "Le Piégeur tente un bluff !";
+  } else {
+    card.classList.add("reflex-card-idle");
+    title.textContent = "👀 Duel de nerfs";
+    sub.textContent = "Surveille le signal vert avec la TV !";
+  }
+}
+
 // ==========================================
 // RENDU TV (HÔTE)
 // ==========================================
@@ -333,6 +459,10 @@ export function renderTv(container, state, { callFn, audio }) {
     stopLoops();
     tvRoundId = cr.roundId;
     flappyLastSabAt = 0;
+    reflexLastFakeAt = 0;
+    reflexFakeUntil = 0;
+    reflexGoPlayed = false;
+    lastReflexTvGame = null;
   }
 
   // #3 FLAPPY CLIMB — Miroir en direct 60 fps depuis /live/{roundId}
@@ -433,17 +563,23 @@ export function renderTv(container, state, { callFn, audio }) {
 
   // #4 RÉFLEXE ÉCLAIR
   if (cr.gameId === 4) {
-    const isOrange = g.signal === "ORANGE" && (Date.now() - (g.lastFakeAt || 0) < 350);
-    const sprite = g.signal === "GO" ? "reflex-go.png" : isOrange ? "reflex-fake.png" : "reflex-idle.png";
+    lastReflexTvGame = g;
+    if (document.getElementById("tv-reflex-panel")) {
+      applyReflexTvState(g, audio);
+      return;
+    }
+
     container.innerHTML =
       '<div class="arena-tv" style="background-image:url(\'assets/minigames/bg-arcade-tv.webp\');">' +
-        '<div class="arena-panel">' +
+        '<div id="tv-reflex-panel" class="arena-panel reflex-panel-idle">' +
           '<div style="color:var(--accent-2);font-weight:700;">#4 · RÉFLEXE ÉCLAIR</div>' +
           '<h2 style="font-family:var(--font-title);margin:8px 0;">' + (active ? active.pseudo : "") + ' : appuie UNIQUEMENT AU VERT !</h2>' +
-          '<img src="assets/minigames/' + sprite + '" style="width:220px;margin:14px auto;display:block;" />' +
-          '<p style="color:var(--text-muted);">Attention aux faux flashs orange du Piégeur…</p>' +
+          '<img id="tv-reflex-img" src="assets/minigames/reflex-idle.png" style="width:220px;margin:14px auto;display:block;" />' +
+          '<p id="tv-reflex-status" style="color:var(--text-muted);font-weight:700;">Attention aux faux flashs orange du Piégeur…</p>' +
         '</div>' +
       '</div>';
+
+    applyReflexTvState(g, audio);
     return;
   }
 
@@ -563,7 +699,7 @@ export function renderMobile(container, state, { callFn, audio }) {
   const cr = state.pub.currentRound;
   const g = cr.game || {};
   const isActive = state.uid === cr.activeUid;
-  const role = cr.roles[state.uid];
+  const role = (cr.roles || {})[state.uid];
   const activePlayer = state.pub.players[cr.activeUid];
 
   if (cr.roundId !== activeRoundId) {
@@ -574,11 +710,16 @@ export function renderMobile(container, state, { callFn, audio }) {
     lastGustSeen = 0;
     flappyLastSabAt = 0;
     flappySabCooldownUntil = 0;
+    reflexLastFakeAt = 0;
+    reflexFakeUntil = 0;
+    reflexGoPlayed = false;
+    reflexBuzzed = false;
+    reflexTrapCooldownUntil = 0;
+    lastReflexMobGame = null;
   }
 
   // --- #3 FLAPPY CLIMB ---
   if (cr.gameId === 3) {
-    // Saboteurs / parieurs
     if (!isActive) {
       if (document.getElementById("btn-flappy-sab")) return;
       const activeName = activePlayer && activePlayer.pseudo ? activePlayer.pseudo : "le joueur";
@@ -625,7 +766,6 @@ export function renderMobile(container, state, { callFn, audio }) {
       return;
     }
 
-    // Joueur actif : ne pas recréer le canvas lors des updates RTDB (ex. sabotage)
     if (document.getElementById("flappy-canvas")) {
       triggerFlappySabotage("mob-flappy-box", "mob-flappy-sab", g.lastSabotage);
       return;
@@ -844,29 +984,102 @@ export function renderMobile(container, state, { callFn, audio }) {
 
   // --- #4 RÉFLEXE ÉCLAIR ---
   if (cr.gameId === 4) {
+    lastReflexMobGame = g;
+
     if (isActive) {
+      if (document.getElementById("btn-reflex-buzz")) {
+        applyReflexMobState(g, audio);
+        return;
+      }
+
       container.innerHTML =
-        '<div class="mobile-shell card" style="text-align:center;">' +
-          '<h2 style="font-family:var(--font-title);">Appuie dès que la TV est VERTE !</h2>' +
-          '<button id="btn-reflex-buzz" class="btn btn-success big-buzzer">⚡ BUZZ</button>' +
+        '<div id="mob-reflex-card" class="mobile-shell card reflex-card-idle" style="text-align:center;gap:14px;">' +
+          '<h2 id="mob-reflex-title" style="font-family:var(--font-title);">Tiens-toi prêt…</h2>' +
+          '<p id="mob-reflex-sub" style="color:var(--text-muted);font-size:0.95rem;">Appuie UNIQUEMENT quand ça passe au VERT !</p>' +
+          '<button id="btn-reflex-buzz" class="big-buzzer reflex-btn reflex-btn-idle" type="button">🔴 ATTENDS…</button>' +
         '</div>';
-      document.getElementById("btn-reflex-buzz").addEventListener("pointerdown", () => {
-        audio.playSfx("buzz");
-        callFn("submitAction", { roomId: state.roomId, type: "BUZZ" });
+
+      const buzzBtn = document.getElementById("btn-reflex-buzz");
+      buzzBtn.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        if (reflexBuzzed) return;
+        reflexBuzzed = true;
+        buzzBtn.textContent = "⚡ BUZZ ENVOYÉ !";
+        if (audio && audio.playSfx) audio.playSfx("buzz");
+        callFn("submitAction", { roomId: state.roomId, type: "BUZZ" }).catch(() => {
+          reflexBuzzed = false;
+          applyReflexMobState(lastReflexMobGame || {}, audio);
+        });
       });
+
+      applyReflexMobState(g, audio);
     } else if (role === "trapper") {
+      if (document.getElementById("btn-reflex-trap")) {
+        const b = document.getElementById("btn-reflex-trap");
+        const st = document.getElementById("mob-reflex-trap-status");
+        if (g.signal === "GO") {
+          b.disabled = true;
+          b.textContent = "🟢 Signal VERT !";
+          if (st) st.textContent = "Le vrai signal est lancé — suspense !";
+        }
+        return;
+      }
+
       container.innerHTML =
-        '<div class="mobile-shell card" style="text-align:center;">' +
+        '<div class="mobile-shell card" style="text-align:center;gap:14px;">' +
           '<h2 style="font-family:var(--font-title);color:var(--accent);">😈 Tu es le Piégeur !</h2>' +
-          '<p style="color:var(--text-muted);margin:8px 0;">Envoie des faux flashs orange (cooldown 1 s) !</p>' +
-          '<button id="btn-reflex-trap" class="btn btn-danger big-buzzer">🟠 FAUX FLASH</button>' +
+          '<p id="mob-reflex-trap-status" style="color:var(--text-muted);margin:4px 0;">Envoie des faux flashs orange (cooldown 1 s) !</p>' +
+          '<button id="btn-reflex-trap" class="btn btn-danger big-buzzer" style="background:linear-gradient(135deg,#ff9f1c,#ea580c);color:#fff;" type="button">🟠 FAUX FLASH</button>' +
         '</div>';
-      document.getElementById("btn-reflex-trap").addEventListener("pointerdown", () => {
-        audio.playSfx("flash");
-        callFn("submitAction", { roomId: state.roomId, type: "FAKE_FLASH" });
+
+      const trapBtn = document.getElementById("btn-reflex-trap");
+      trapBtn.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        if (Date.now() < reflexTrapCooldownUntil) return;
+        if (lastReflexMobGame && lastReflexMobGame.signal === "GO") return;
+        reflexTrapCooldownUntil = Date.now() + 1000;
+        trapBtn.disabled = true;
+        trapBtn.textContent = "⏳ Recharge (1 s)…";
+        const stEl = document.getElementById("mob-reflex-trap-status");
+        if (stEl) stEl.textContent = "⚡ Faux flash envoyé !";
+        if (audio && audio.playSfx) audio.playSfx("flash");
+        callFn("submitAction", { roomId: state.roomId, type: "FAKE_FLASH" }).catch(() => {});
+
+        if (reflexTrapCooldownTimer) clearTimeout(reflexTrapCooldownTimer);
+        reflexTrapCooldownTimer = setTimeout(() => {
+          reflexTrapCooldownTimer = null;
+          const b = document.getElementById("btn-reflex-trap");
+          const st = document.getElementById("mob-reflex-trap-status");
+          if (!b) return;
+          if (lastReflexMobGame && lastReflexMobGame.signal === "GO") {
+            b.disabled = true;
+            b.textContent = "🟢 Signal VERT !";
+            if (st) st.textContent = "Le vrai signal est lancé — suspense !";
+          } else {
+            b.disabled = false;
+            b.textContent = "🟠 FAUX FLASH";
+            if (st) st.textContent = "Envoie des faux flashs orange (cooldown 1 s) !";
+          }
+        }, 1000);
       });
+
+      if (g.signal === "GO") {
+        trapBtn.disabled = true;
+        trapBtn.textContent = "🟢 Signal VERT !";
+      }
     } else {
-      container.innerHTML = '<div class="mobile-shell card" style="text-align:center;">👀 Regarde le duel de nerfs sur la TV !</div>';
+      if (document.getElementById("mob-reflex-spec-card")) {
+        applyReflexSpecState(g, audio);
+        return;
+      }
+
+      container.innerHTML =
+        '<div id="mob-reflex-spec-card" class="mobile-shell card reflex-card-idle" style="text-align:center;gap:10px;">' +
+          '<h2 id="mob-reflex-spec-title" style="font-family:var(--font-title);">👀 Duel de nerfs</h2>' +
+          '<p id="mob-reflex-spec-sub" style="color:var(--text-muted);">Surveille le signal vert avec la TV !</p>' +
+        '</div>';
+
+      applyReflexSpecState(g, audio);
     }
     return;
   }
