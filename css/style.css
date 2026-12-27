@@ -636,4 +636,44 @@ canvas.game-canvas {
 .big-buzzer.reflex-btn:active {
   transform: translateY(4px);
 }
+.reflex-trap-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: 100%;
+}
+
+.reflex-trap-timer {
+  display: inline-block;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  font-family: var(--font-title);
+  font-size: 0.95rem;
+  color: var(--accent);
+}
+
+.big-buzzer.reflex-btn.reflex-trap-fake {
+  min-height: 112px;
+  background: linear-gradient(135deg, #ff9f1c, #ea580c);
+  border: 4px solid #fed7aa;
+  box-shadow: 0 6px 0 #9a3412;
+  color: #fff;
+}
+
+.big-buzzer.reflex-btn.reflex-trap-go {
+  min-height: 112px;
+  background: linear-gradient(135deg, #22c55e, #15803d);
+  border: 4px solid #bbf7d0;
+  box-shadow: 0 6px 0 #14532d, 0 0 22px rgba(34, 197, 94, 0.65);
+  color: #fff;
+}
+
+.big-buzzer.reflex-btn.reflex-trap-fake:disabled,
+.big-buzzer.reflex-btn.reflex-trap-go:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  box-shadow: none;
+}
 
