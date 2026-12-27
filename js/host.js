@@ -10,8 +10,9 @@ import * as cat3 from "./minigames/cat3-collectif.js?v=3";
 import * as cat4 from "./minigames/cat4-duels.js?v=2";
 
 // --- Réglages rapides plateau & roues ---
-const BOARD_SLOT0_PCT = 2.5;     // Centre vertical du barreau 1 (pos = 0)
-const BOARD_SLOT19_PCT = 97.5;   // Centre vertical du barreau 20 (pos = 19)
+const BOARD_SLOT0_PCT = 2.8;     // Centre vertical du barreau 1 (pos = 0)
+const BOARD_SLOT19_PCT = 97.2;   // Centre vertical du barreau 20 (pos = 19)
+const LADDER_FALLBACK_RATIO = 0.16; // Ratio largeur/hauteur estimé avant fin de recadrage
 const ANIM_START_DELAY_MS = 380; // Courte pause à l'ancienne case avant le glissement
 const RESULT_DISPLAY_MS = 6500;  // Temps mort résultats (sans popup sur les échelles)
 const WHEEL_DISPLAY_MS = 11000;  // Durée d'affichage de la fiche détaillée de roue
@@ -127,6 +128,7 @@ let boardCountdownInterval = null;
 let lastPhaseKey = null;
 let lastRenderedBoardKey = null;
 let fsListenerBound = false;
+let resizeListenerBound = false;
 
 // Dernier état / conteneur (utile pour enchaîner carte roue -> temps mort plateau)
 let latestHostContainer = null;
@@ -147,7 +149,7 @@ let wheelRemainingMs = WHEEL_DISPLAY_MS;
 let wheelLastTickAt = 0;
 let wheelHasMovement = false;
 
-// Cache de recadrage automatique des sprites (échelles & pions)
+// Cache de recadrage automatique des sprites : cacheKey -> { url, ratio }
 const trimmedSpriteCache = new Map();
 const trimmedSpritePending = new Set();
 
@@ -173,102 +175,174 @@ function saveKnownPositions(pub) {
   });
 }
 
-function getTrimmedSpriteUrl(src, isLadder) {
+/**
+ * Calcule une hauteur unique pour toutes les échelles et ajuste chaque .ladder-track
+ * au ratio exact de son PNG recadré (zéro espace vide autour de l'échelle).
+ */
+function syncLadderLayout() {
+  const row = document.querySelector(".board-stage .ladders-row");
+  if (!row) return;
+  const tracks = Array.from(row.querySelectorAll(".ladder-track"));
+  if (tracks.length === 0) return;
+
+  const rowStyle = window.getComputedStyle(row);
+  const padTop = parseFloat(rowStyle.paddingTop) || 0;
+  const padBottom = parseFloat(rowStyle.paddingBottom) || 0;
+  const padLeft = parseFloat(rowStyle.paddingLeft) || 0;
+  const padRight = parseFloat(rowStyle.paddingRight) || 0;
+  const gapX = parseFloat(rowStyle.columnGap || rowStyle.gap) || 12;
+
+  const availH = Math.max(120, row.clientHeight - padTop - padBottom);
+  const availW = Math.max(160, row.clientWidth - padLeft - padRight);
+
+  const labelSample = row.querySelector(".ladder-label");
+  const labelH = labelSample ? Math.max(24, labelSample.offsetHeight) : 28;
+  const colGapY = 6;
+  const topSafe = 18;
+  const maxH = Math.max(100, availH - labelH - colGapY - topSafe);
+
+  const ratios = tracks.map(t => {
+    const key = t.getAttribute("data-trim-key") || "";
+    const cached = trimmedSpriteCache.get(key);
+    if (cached && cached.ratio > 0) return cached.ratio;
+    return LADDER_FALLBACK_RATIO;
+  });
+
+  const totalRatio = ratios.reduce((sum, r) => sum + r, 0);
+  const availForLaddersW = Math.max(60, availW - gapX * (tracks.length - 1));
+  const maxHByWidth = totalRatio > 0 ? (availForLaddersW / totalRatio) : maxH;
+
+  const targetH = Math.floor(Math.max(100, Math.min(maxH, maxHByWidth)));
+
+  tracks.forEach((t, i) => {
+    const w = Math.max(28, Math.round(targetH * ratios[i]));
+    t.style.height = targetH + "px";
+    t.style.width = w + "px";
+  });
+}
+
+function scheduleLadderLayout() {
+  syncLadderLayout();
+  requestAnimationFrame(syncLadderLayout);
+}
+
+function getTrimmedSprite(src, isLadder) {
   const cacheKey = (isLadder ? "L:" : "P:") + src;
   if (trimmedSpriteCache.has(cacheKey)) return trimmedSpriteCache.get(cacheKey);
-  if (trimmedSpritePending.has(cacheKey)) return src;
 
-  trimmedSpritePending.add(cacheKey);
-  const img = new Image();
-  img.onload = () => {
-    try {
-      const natW = img.naturalWidth;
-      const natH = img.naturalHeight;
-      if (!natW || !natH) {
-        trimmedSpriteCache.set(cacheKey, src);
-        return;
-      }
+  if (!trimmedSpritePending.has(cacheKey)) {
+    trimmedSpritePending.add(cacheKey);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const natW = img.naturalWidth;
+        const natH = img.naturalHeight;
+        if (!natW || !natH) {
+          trimmedSpriteCache.set(cacheKey, {
+            url: src,
+            ratio: isLadder ? LADDER_FALLBACK_RATIO : 1
+          });
+          return;
+        }
 
-      const maxScan = 512;
-      const scale = Math.min(1, maxScan / Math.max(natW, natH));
-      const sw = Math.max(1, Math.round(natW * scale));
-      const sh = Math.max(1, Math.round(natH * scale));
-      const tmp = document.createElement("canvas");
-      tmp.width = sw;
-      tmp.height = sh;
-      const tctx = tmp.getContext("2d");
-      tctx.drawImage(img, 0, 0, sw, sh);
-      const data = tctx.getImageData(0, 0, sw, sh).data;
+        const maxScan = 512;
+        const scale = Math.min(1, maxScan / Math.max(natW, natH));
+        const sw = Math.max(1, Math.round(natW * scale));
+        const sh = Math.max(1, Math.round(natH * scale));
+        const tmp = document.createElement("canvas");
+        tmp.width = sw;
+        tmp.height = sh;
+        const tctx = tmp.getContext("2d");
+        tctx.drawImage(img, 0, 0, sw, sh);
+        const data = tctx.getImageData(0, 0, sw, sh).data;
 
-      // Comptage par ligne/colonne pour ignorer ombres floues et pixels parasites
-      const alphaMin = isLadder ? 150 : 90;
-      const rowCounts = new Int32Array(sh);
-      const colCounts = new Int32Array(sw);
-      for (let y = 0; y < sh; y++) {
-        const row = y * sw * 4;
-        for (let x = 0; x < sw; x++) {
-          if (data[row + x * 4 + 3] > alphaMin) {
-            rowCounts[y]++;
-            colCounts[x]++;
+        // Comptage par ligne/colonne pour ignorer ombres floues et pixels parasites
+        const alphaMin = isLadder ? 150 : 90;
+        const rowCounts = new Int32Array(sh);
+        const colCounts = new Int32Array(sw);
+        for (let y = 0; y < sh; y++) {
+          const row = y * sw * 4;
+          for (let x = 0; x < sw; x++) {
+            if (data[row + x * 4 + 3] > alphaMin) {
+              rowCounts[y]++;
+              colCounts[x]++;
+            }
           }
         }
-      }
 
-      let maxRow = 0, maxCol = 0;
-      for (let y = 0; y < sh; y++) if (rowCounts[y] > maxRow) maxRow = rowCounts[y];
-      for (let x = 0; x < sw; x++) if (colCounts[x] > maxCol) maxCol = colCounts[x];
+        let maxRow = 0, maxCol = 0;
+        for (let y = 0; y < sh; y++) if (rowCounts[y] > maxRow) maxRow = rowCounts[y];
+        for (let x = 0; x < sw; x++) if (colCounts[x] > maxCol) maxCol = colCounts[x];
 
-      let finalUrl = src;
-      if (maxRow > 0 && maxCol > 0) {
-        const rowRatio = isLadder ? 0.25 : 0.04;
-        const colRatio = isLadder ? 0.25 : 0.04;
-        const rowThresh = Math.max(1, Math.floor(maxRow * rowRatio));
-        const colThresh = Math.max(1, Math.floor(maxCol * colRatio));
+        let finalUrl = src;
+        let finalRatio = natW / natH;
 
-        let minY = 0, maxY = sh - 1, minX = 0, maxX = sw - 1;
-        while (minY < sh && rowCounts[minY] < rowThresh) minY++;
-        while (maxY > minY && rowCounts[maxY] < rowThresh) maxY--;
-        while (minX < sw && colCounts[minX] < colThresh) minX++;
-        while (maxX > minX && colCounts[maxX] < colThresh) maxX--;
+        if (maxRow > 0 && maxCol > 0) {
+          const rowRatio = isLadder ? 0.15 : 0.04;
+          const colRatio = isLadder ? 0.25 : 0.04;
+          const rowThresh = Math.max(1, Math.floor(maxRow * rowRatio));
+          const colThresh = Math.max(1, Math.floor(maxCol * colRatio));
 
-        const rx = natW / sw;
-        const ry = natH / sh;
-        const cx = Math.max(0, Math.floor(minX * rx));
-        const cy = Math.max(0, Math.floor(minY * ry));
-        const cw = Math.min(natW - cx, Math.ceil((maxX - minX + 1) * rx));
-        const ch = Math.min(natH - cy, Math.ceil((maxY - minY + 1) * ry));
+          let minY = 0, maxY = sh - 1, minX = 0, maxX = sw - 1;
+          while (minY < sh && rowCounts[minY] < rowThresh) minY++;
+          while (maxY > minY && rowCounts[maxY] < rowThresh) maxY--;
+          while (minX < sw && colCounts[minX] < colThresh) minX++;
+          while (maxX > minX && colCounts[maxX] < colThresh) maxX--;
 
-        if (cw >= 16 && ch >= 16 && (cw < natW - 2 || ch < natH - 2)) {
-          const outMax = 960;
-          const outScale = Math.min(1, outMax / Math.max(cw, ch));
-          const ow = Math.max(1, Math.round(cw * outScale));
-          const oh = Math.max(1, Math.round(ch * outScale));
-          const out = document.createElement("canvas");
-          out.width = ow;
-          out.height = oh;
-          out.getContext("2d").drawImage(img, cx, cy, cw, ch, 0, 0, ow, oh);
-          finalUrl = out.toDataURL("image/png");
+          const rx = natW / sw;
+          const ry = natH / sh;
+          const cx = Math.max(0, Math.floor(minX * rx));
+          const cy = Math.max(0, Math.floor(minY * ry));
+          const cw = Math.min(natW - cx, Math.ceil((maxX - minX + 1) * rx));
+          const ch = Math.min(natH - cy, Math.ceil((maxY - minY + 1) * ry));
+
+          if (cw >= 16 && ch >= 16) {
+            finalRatio = cw / ch;
+            if (cw < natW - 2 || ch < natH - 2) {
+              const outMax = 960;
+              const outScale = Math.min(1, outMax / Math.max(cw, ch));
+              const ow = Math.max(1, Math.round(cw * outScale));
+              const oh = Math.max(1, Math.round(ch * outScale));
+              const out = document.createElement("canvas");
+              out.width = ow;
+              out.height = oh;
+              out.getContext("2d").drawImage(img, cx, cy, cw, ch, 0, 0, ow, oh);
+              finalUrl = out.toDataURL("image/png");
+            }
+          }
         }
-      }
 
-      trimmedSpriteCache.set(cacheKey, finalUrl);
-      if (finalUrl !== src) {
-        document.querySelectorAll("img[data-trim-key]").forEach(el => {
-          if (el.getAttribute("data-trim-key") === cacheKey) el.src = finalUrl;
+        trimmedSpriteCache.set(cacheKey, { url: finalUrl, ratio: finalRatio });
+        if (finalUrl !== src) {
+          document.querySelectorAll("img[data-trim-key]").forEach(el => {
+            if (el.getAttribute("data-trim-key") === cacheKey) el.src = finalUrl;
+          });
+        }
+        if (isLadder) scheduleLadderLayout();
+      } catch (_) {
+        trimmedSpriteCache.set(cacheKey, {
+          url: src,
+          ratio: isLadder ? LADDER_FALLBACK_RATIO : 1
         });
+        if (isLadder) scheduleLadderLayout();
+      } finally {
+        trimmedSpritePending.delete(cacheKey);
       }
-    } catch (_) {
-      trimmedSpriteCache.set(cacheKey, src);
-    } finally {
+    };
+    img.onerror = () => {
       trimmedSpritePending.delete(cacheKey);
-    }
+      trimmedSpriteCache.set(cacheKey, {
+        url: src,
+        ratio: isLadder ? LADDER_FALLBACK_RATIO : 1
+      });
+    };
+    img.src = src;
+  }
+
+  return {
+    url: src,
+    ratio: isLadder ? LADDER_FALLBACK_RATIO : 1
   };
-  img.onerror = () => {
-    trimmedSpritePending.delete(cacheKey);
-    trimmedSpriteCache.set(cacheKey, src);
-  };
-  img.src = src;
-  return src;
 }
 
 function isFullscreenActive() {
@@ -283,6 +357,8 @@ function updateFullscreenButton() {
   btn.title = active ? "Quitter le plein écran" : "Plein écran";
   btn.setAttribute("aria-label", btn.title);
   btn.classList.toggle("is-active", active);
+  scheduleLadderLayout();
+  setTimeout(syncLadderLayout, 180);
 }
 
 function toggleFullscreen() {
@@ -334,7 +410,11 @@ function toggleFullscreen() {
   }
 }
 
-function ensureFullscreenButton(container) {
+function ensureGlobalListeners(container) {
+  if (!resizeListenerBound) {
+    resizeListenerBound = true;
+    window.addEventListener("resize", scheduleLadderLayout);
+  }
   if (!fsListenerBound) {
     fsListenerBound = true;
     document.addEventListener("fullscreenchange", updateFullscreenButton);
@@ -459,6 +539,7 @@ function syncWheelTimerUi() {
   }
   if (peekDock) {
     peekDock.style.display = wheelCardHidden ? "flex" : "none";
+    scheduleLadderLayout();
   }
   if (peekBtn) {
     peekBtn.textContent = "👁 Voir l'échelle";
@@ -512,7 +593,7 @@ function startWheelCountdown() {
 export function renderHost(container, state) {
   latestHostContainer = container;
   latestHostState = state;
-  ensureFullscreenButton(container);
+  ensureGlobalListeners(container);
 
   const pub = state.pub;
   const roundId = pub.currentRound && pub.currentRound.roundId ? pub.currentRound.roundId : "";
@@ -585,7 +666,6 @@ function handlePhaseTransition(pub, roomId) {
       audio.playBgm(pub.currentRound.bgm, 0.4);
     }
   } else if (pub.phase === "ROUND_RESULT") {
-    // Prépare l'animation ancienne case -> nouvelle case sur plateau dégagé
     const cr = pub.currentRound || {};
     const deltas = (cr.result && cr.result.deltas) || {};
     const players = getOrderedPlayers(pub);
@@ -617,7 +697,6 @@ function handlePhaseTransition(pub, roomId) {
       callFn("advancePhase", { roomId }).catch(() => {});
     });
   } else if (pub.phase === "WHEELS" && pub.activeWheel) {
-    // Prépare la comparaison avant/après la roue (garde les pions à l'ancienne case pendant la lecture)
     wheelSubStage = "CARD";
     wheelCardHidden = false;
     wheelHasMovement = false;
@@ -757,8 +836,8 @@ function buildLaddersHtml(players, positionMap, deltaMap, showPop) {
     const pawnRaw = "./Party%20game%20assets/Pion-" + p.color + ".png";
     const ladderKey = "L:" + ladderRaw;
     const pawnKey = "P:" + pawnRaw;
-    const ladderSrc = getTrimmedSpriteUrl(ladderRaw, true);
-    const pawnSrc = getTrimmedSpriteUrl(pawnRaw, false);
+    const ladderSprite = getTrimmedSprite(ladderRaw, true);
+    const pawnSprite = getTrimmedSprite(pawnRaw, false);
 
     const badges =
       (p.shield ? '<img src="assets/ui/badge-shield.png" title="Bouclier" />' : "") +
@@ -771,12 +850,12 @@ function buildLaddersHtml(players, positionMap, deltaMap, showPop) {
       : "";
 
     return '<div class="ladder-col">' +
-      '<div class="ladder-track">' +
-        '<img class="ladder-img" data-trim-key="' + escapeHtml(ladderKey) + '" src="' + ladderSrc + '" alt="Échelle ' + escapeHtml(p.color) + '" />' +
+      '<div class="ladder-track" data-trim-key="' + escapeHtml(ladderKey) + '">' +
+        '<img class="ladder-img" data-trim-key="' + escapeHtml(ladderKey) + '" src="' + ladderSprite.url + '" alt="Échelle ' + escapeHtml(p.color) + '" />' +
         '<div class="pawn-wrap" data-uid="' + escapeHtml(p.uid) + '" style="bottom:' + bottomPct.toFixed(2) + '%;">' +
           deltaHtml +
           '<div class="pawn-badges">' + badges + '</div>' +
-          '<img class="pawn-img" data-trim-key="' + escapeHtml(pawnKey) + '" src="' + pawnSrc + '" alt="' + escapeHtml(p.pseudo) + '" />' +
+          '<img class="pawn-img" data-trim-key="' + escapeHtml(pawnKey) + '" src="' + pawnSprite.url + '" alt="' + escapeHtml(p.pseudo) + '" />' +
         '</div>' +
       '</div>' +
       '<div class="ladder-label" title="' + escapeHtml(p.pseudo) + '">' + escapeHtml(p.pseudo) + ' (' + labelPos + '/20)</div>' +
@@ -790,6 +869,7 @@ function renderChooseGameBoard(container, state, phaseKey) {
   const useSideDock = players.length <= 4;
   const renderKey = phaseKey + "_CHOOSE_" + (useSideDock ? "S" : "B");
   if (renderKey === lastRenderedBoardKey && document.getElementById("board-choose-dock")) {
+    scheduleLadderLayout();
     return;
   }
   lastRenderedBoardKey = renderKey;
@@ -853,6 +933,8 @@ function renderChooseGameBoard(container, state, phaseKey) {
         '</div>' +
       '</div>';
   }
+
+  scheduleLadderLayout();
 }
 
 function renderResultBoard(container, state, phaseKey) {
@@ -860,6 +942,7 @@ function renderResultBoard(container, state, phaseKey) {
   const players = getOrderedPlayers(pub);
   const renderKey = phaseKey + "_RESULT";
   if (renderKey === lastRenderedBoardKey && document.getElementById("board-result-dock")) {
+    scheduleLadderLayout();
     return;
   }
   lastRenderedBoardKey = renderKey;
@@ -899,6 +982,8 @@ function renderResultBoard(container, state, phaseKey) {
       '</div>' +
     '</div>';
 
+  scheduleLadderLayout();
+
   const skipBtn = document.getElementById("btn-skip-phase");
   if (skipBtn) {
     skipBtn.addEventListener("click", () => {
@@ -917,6 +1002,7 @@ function renderWheelCardBoard(container, state, phaseKey) {
   const renderKey = phaseKey + "_WCARD";
   if (renderKey === lastRenderedBoardKey && document.getElementById("board-wheel-card")) {
     syncWheelTimerUi();
+    scheduleLadderLayout();
     return;
   }
   lastRenderedBoardKey = renderKey;
@@ -932,7 +1018,7 @@ function renderWheelCardBoard(container, state, phaseKey) {
   const targetPlayer = pub.players && w.uid ? pub.players[w.uid] : null;
   const pawnRaw = targetPlayer ? "./Party%20game%20assets/Pion-" + targetPlayer.color + ".png" : "";
   const pawnKey = pawnRaw ? "P:" + pawnRaw : "";
-  const pawnSrc = pawnRaw ? getTrimmedSpriteUrl(pawnRaw, false) : "";
+  const pawnSprite = pawnRaw ? getTrimmedSprite(pawnRaw, false) : null;
   const remainingWheels = Array.isArray(pub.wheelQueue) ? pub.wheelQueue.length : 0;
   const initSec = Math.max(0, Math.ceil(wheelRemainingMs / 1000));
   const laddersHtml = buildLaddersHtml(players, animStartPositions, null, false);
@@ -948,7 +1034,7 @@ function renderWheelCardBoard(container, state, phaseKey) {
                 '<span class="wheel-type-badge ' + typeMeta.cls + '">' + typeMeta.label + '</span>' +
                 '<img class="wheel-img" src="assets/ui/' + typeMeta.img + '" alt="Roue ' + escapeHtml(w.type) + '" />' +
                 '<div class="wheel-player-pill">' +
-                  (pawnSrc ? '<img data-trim-key="' + escapeHtml(pawnKey) + '" src="' + pawnSrc + '" alt="" />' : "") +
+                  (pawnSprite ? '<img data-trim-key="' + escapeHtml(pawnKey) + '" src="' + pawnSprite.url + '" alt="" />' : "") +
                   '<span>' + escapeHtml(w.pseudo || "Joueur") + '</span>' +
                 '</div>' +
               '</div>' +
@@ -996,6 +1082,7 @@ function renderWheelCardBoard(container, state, phaseKey) {
     '</div>';
 
   syncWheelTimerUi();
+  scheduleLadderLayout();
 
   document.getElementById("btn-wheel-pause")?.addEventListener("click", () => {
     wheelPaused = !wheelPaused;
@@ -1049,6 +1136,8 @@ function renderWheelMoveBoard(container, state) {
         '</div>' +
       '</div>' +
     '</div>';
+
+  scheduleLadderLayout();
 
   const skipBtn = document.getElementById("btn-skip-phase");
   if (skipBtn) {
