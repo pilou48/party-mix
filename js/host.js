@@ -10,10 +10,13 @@ import * as cat3 from "./minigames/cat3-collectif.js?v=3";
 import * as cat4 from "./minigames/cat4-duels.js?v=2";
 
 // --- Réglages rapides plateau & roues ---
-const BOARD_SLOT0_PCT = 3.2;     // Centre vertical de l'échelon 0 (bas de l'échelle recadrée)
-const BOARD_SLOT20_PCT = 96.8;   // Centre vertical de l'échelon 20 (haut de l'échelle recadrée)
-const WHEEL_DISPLAY_MS = 12000;  // Durée d'affichage de l'écran de tirage de roue (12 s)
-const RESULT_DISPLAY_MS = 5500;  // Durée d'affichage des scores d'une manche
+const BOARD_SLOT0_PCT = 2.6;     // Centre vertical du barreau 0 (bas de l'échelle recadrée)
+const BOARD_SLOT20_PCT = 97.4;   // Centre vertical du barreau 20 (haut de l'échelle recadrée)
+const ANIM_START_DELAY_MS = 380; // Courte pause à l'ancienne case avant le glissement
+const RESULT_DISPLAY_MS = 6500;  // Temps mort résultats (sans popup sur les échelles)
+const WHEEL_DISPLAY_MS = 11000;  // Durée d'affichage de la fiche détaillée de roue
+const WHEEL_MOVE_MS = 3400;      // Temps mort après fermeture de la roue (avec déplacement)
+const WHEEL_BADGE_MS = 2000;     // Temps mort court après une roue de badge (sans déplacement)
 
 const MINIGAME_LIST = [
   { id: 1,  name: "1. Vérité du Groupe",        thumb: "thumb-01.webp" },
@@ -119,15 +122,30 @@ const ICON_FS_EXIT =
   '</svg>';
 
 let phaseTimer = null;
+let animStartTimer = null;
 let boardCountdownInterval = null;
 let lastPhaseKey = null;
 let lastRenderedBoardKey = null;
 let fsListenerBound = false;
 
-// État minuterie roue (avec support Pause / Reprendre)
+// Dernier état / conteneur (utile pour enchaîner carte roue -> temps mort plateau)
+let latestHostContainer = null;
+let latestHostState = null;
+
+// Suivi des positions pour animer les déplacements sur l'échelle
+let lastKnownPositions = {};
+let animStartPositions = {};
+let animTargetPositions = {};
+let animDeltaBadges = {};
+let animHasTriggered = false;
+
+// État spécifique aux roues (temps 1: fiche détaillée / temps 2: déplacement dégagé)
+let wheelSubStage = "CARD"; // "CARD" | "MOVE"
+let wheelCardHidden = false;
 let wheelPaused = false;
 let wheelRemainingMs = WHEEL_DISPLAY_MS;
 let wheelLastTickAt = 0;
+let wheelHasMovement = false;
 
 // Cache de recadrage automatique des sprites (échelles & pions)
 const trimmedSpriteCache = new Map();
@@ -142,18 +160,31 @@ function escapeHtml(str) {
     .replace(/'/g, "&#39;");
 }
 
-function getTrimmedSpriteUrl(src) {
-  if (trimmedSpriteCache.has(src)) return trimmedSpriteCache.get(src);
-  if (trimmedSpritePending.has(src)) return src;
+function posToBottomPct(pos) {
+  const clamped = Math.max(0, Math.min(20, Number(pos || 0)));
+  return BOARD_SLOT0_PCT + (clamped / 20) * (BOARD_SLOT20_PCT - BOARD_SLOT0_PCT);
+}
 
-  trimmedSpritePending.add(src);
+function saveKnownPositions(pub) {
+  const map = (pub && pub.players) || {};
+  Object.keys(map).forEach(uid => {
+    if (map[uid]) lastKnownPositions[uid] = Number(map[uid].pos || 0);
+  });
+}
+
+function getTrimmedSpriteUrl(src, isLadder) {
+  const cacheKey = (isLadder ? "L:" : "P:") + src;
+  if (trimmedSpriteCache.has(cacheKey)) return trimmedSpriteCache.get(cacheKey);
+  if (trimmedSpritePending.has(cacheKey)) return src;
+
+  trimmedSpritePending.add(cacheKey);
   const img = new Image();
   img.onload = () => {
     try {
       const natW = img.naturalWidth;
       const natH = img.naturalHeight;
       if (!natW || !natH) {
-        trimmedSpriteCache.set(src, src);
+        trimmedSpriteCache.set(cacheKey, src);
         return;
       }
 
@@ -168,28 +199,45 @@ function getTrimmedSpriteUrl(src) {
       tctx.drawImage(img, 0, 0, sw, sh);
       const data = tctx.getImageData(0, 0, sw, sh).data;
 
-      let minX = sw, minY = sh, maxX = -1, maxY = -1;
+      // Comptage par ligne/colonne pour ignorer ombres floues et pixels parasites
+      const alphaMin = isLadder ? 150 : 90;
+      const rowCounts = new Int32Array(sh);
+      const colCounts = new Int32Array(sw);
       for (let y = 0; y < sh; y++) {
         const row = y * sw * 4;
         for (let x = 0; x < sw; x++) {
-          if (data[row + x * 4 + 3] > 60) {
-            if (x < minX) minX = x;
-            if (x > maxX) maxX = x;
-            if (y < minY) minY = y;
-            if (y > maxY) maxY = y;
+          if (data[row + x * 4 + 3] > alphaMin) {
+            rowCounts[y]++;
+            colCounts[x]++;
           }
         }
       }
 
+      let maxRow = 0, maxCol = 0;
+      for (let y = 0; y < sh; y++) if (rowCounts[y] > maxRow) maxRow = rowCounts[y];
+      for (let x = 0; x < sw; x++) if (colCounts[x] > maxCol) maxCol = colCounts[x];
+
       let finalUrl = src;
-      if (maxX >= minX && maxY >= minY) {
+      if (maxRow > 0 && maxCol > 0) {
+        const rowRatio = isLadder ? 0.25 : 0.04;
+        const colRatio = isLadder ? 0.25 : 0.04;
+        const rowThresh = Math.max(1, Math.floor(maxRow * rowRatio));
+        const colThresh = Math.max(1, Math.floor(maxCol * colRatio));
+
+        let minY = 0, maxY = sh - 1, minX = 0, maxX = sw - 1;
+        while (minY < sh && rowCounts[minY] < rowThresh) minY++;
+        while (maxY > minY && rowCounts[maxY] < rowThresh) maxY--;
+        while (minX < sw && colCounts[minX] < colThresh) minX++;
+        while (maxX > minX && colCounts[maxX] < colThresh) maxX--;
+
         const rx = natW / sw;
         const ry = natH / sh;
         const cx = Math.max(0, Math.floor(minX * rx));
         const cy = Math.max(0, Math.floor(minY * ry));
         const cw = Math.min(natW - cx, Math.ceil((maxX - minX + 1) * rx));
         const ch = Math.min(natH - cy, Math.ceil((maxY - minY + 1) * ry));
-        if (cw >= 8 && ch >= 8 && (cw < natW - 2 || ch < natH - 2)) {
+
+        if (cw >= 16 && ch >= 16 && (cw < natW - 2 || ch < natH - 2)) {
           const outMax = 960;
           const outScale = Math.min(1, outMax / Math.max(cw, ch));
           const ow = Math.max(1, Math.round(cw * outScale));
@@ -202,21 +250,21 @@ function getTrimmedSpriteUrl(src) {
         }
       }
 
-      trimmedSpriteCache.set(src, finalUrl);
+      trimmedSpriteCache.set(cacheKey, finalUrl);
       if (finalUrl !== src) {
-        document.querySelectorAll("img[data-trim-src]").forEach(el => {
-          if (el.getAttribute("data-trim-src") === src) el.src = finalUrl;
+        document.querySelectorAll("img[data-trim-key]").forEach(el => {
+          if (el.getAttribute("data-trim-key") === cacheKey) el.src = finalUrl;
         });
       }
     } catch (_) {
-      trimmedSpriteCache.set(src, src);
+      trimmedSpriteCache.set(cacheKey, src);
     } finally {
-      trimmedSpritePending.delete(src);
+      trimmedSpritePending.delete(cacheKey);
     }
   };
   img.onerror = () => {
-    trimmedSpritePending.delete(src);
-    trimmedSpriteCache.set(src, src);
+    trimmedSpritePending.delete(cacheKey);
+    trimmedSpriteCache.set(cacheKey, src);
   };
   img.src = src;
   return src;
@@ -326,6 +374,10 @@ function clearPhaseTimer() {
     clearTimeout(phaseTimer);
     phaseTimer = null;
   }
+  if (animStartTimer) {
+    clearTimeout(animStartTimer);
+    animStartTimer = null;
+  }
   if (boardCountdownInterval) {
     clearInterval(boardCountdownInterval);
     boardCountdownInterval = null;
@@ -365,10 +417,30 @@ function startBoardCountdown(durationMs, onDone) {
   }, durationMs);
 }
 
+function triggerPawnSlideAnimation() {
+  if (animStartTimer) clearTimeout(animStartTimer);
+  animStartTimer = setTimeout(() => {
+    animStartTimer = null;
+    animHasTriggered = true;
+    document.querySelectorAll(".pawn-wrap[data-uid]").forEach(wrap => {
+      const uid = wrap.getAttribute("data-uid");
+      if (uid && animTargetPositions[uid] != null) {
+        wrap.style.bottom = posToBottomPct(animTargetPositions[uid]).toFixed(2) + "%";
+      }
+      const pop = wrap.querySelector(".pawn-delta-pop");
+      if (pop) pop.classList.add("is-visible");
+    });
+  }, ANIM_START_DELAY_MS);
+}
+
 function syncWheelTimerUi() {
   const timerEl = document.getElementById("board-phase-timer");
   const fillEl = document.getElementById("wheel-progress-fill");
   const pauseBtn = document.getElementById("btn-wheel-pause");
+  const peekBtn = document.getElementById("btn-wheel-peek");
+  const backdrop = document.getElementById("wheel-backdrop");
+  const peekDock = document.getElementById("wheel-peek-dock");
+
   if (timerEl) {
     const sec = Math.max(0, Math.ceil(wheelRemainingMs / 1000));
     timerEl.textContent = wheelPaused ? "⏸ " + sec + " s" : sec + " s";
@@ -381,10 +453,41 @@ function syncWheelTimerUi() {
     pauseBtn.textContent = wheelPaused ? "▶ Reprendre" : "⏸ Pause";
     pauseBtn.classList.toggle("is-paused", wheelPaused);
   }
+  if (backdrop) {
+    backdrop.classList.toggle("is-hidden", wheelCardHidden);
+  }
+  if (peekDock) {
+    peekDock.style.display = wheelCardHidden ? "flex" : "none";
+  }
+  if (peekBtn) {
+    peekBtn.textContent = "👁 Voir l'échelle";
+  }
 }
 
-function startWheelCountdown(roomId) {
+function enterWheelMoveStage() {
+  if (!latestHostContainer || !latestHostState) return;
+  const pub = latestHostState.pub;
+  const roomId = latestHostState.roomId;
+  clearPhaseTimer();
+
+  wheelSubStage = "MOVE";
+  wheelCardHidden = false;
+  animHasTriggered = false;
+  lastRenderedBoardKey = null;
+
+  renderWheelMoveBoard(latestHostContainer, latestHostState);
+  triggerPawnSlideAnimation();
+
+  const waitMs = wheelHasMovement ? WHEEL_MOVE_MS : WHEEL_BADGE_MS;
+  startBoardCountdown(waitMs, () => {
+    saveKnownPositions(pub);
+    callFn("advancePhase", { roomId }).catch(() => {});
+  });
+}
+
+function startWheelCountdown() {
   wheelPaused = false;
+  wheelCardHidden = false;
   wheelRemainingMs = WHEEL_DISPLAY_MS;
   wheelLastTickAt = performance.now();
   syncWheelTimerUi();
@@ -400,12 +503,14 @@ function startWheelCountdown(roomId) {
     if (wheelRemainingMs <= 0) {
       wheelRemainingMs = 0;
       clearPhaseTimer();
-      callFn("advancePhase", { roomId }).catch(() => {});
+      enterWheelMoveStage();
     }
   }, 150);
 }
 
 export function renderHost(container, state) {
+  latestHostContainer = container;
+  latestHostState = state;
   ensureFullscreenButton(container);
 
   const pub = state.pub;
@@ -419,17 +524,22 @@ export function renderHost(container, state) {
     clearPhaseTimer();
     lastPhaseKey = phaseKey;
     lastRenderedBoardKey = null;
+    animHasTriggered = false;
     handlePhaseTransition(pub, state.roomId);
   }
 
   switch (pub.phase) {
     case "LOBBY":
+      saveKnownPositions(pub);
       return renderLobby(container, state);
     case "CHOOSE_GAME":
-      return renderBoardWithOverlay(container, state, buildChooseGameOverlay(pub), phaseKey, "board-choose-card");
+      saveKnownPositions(pub);
+      return renderChooseGameBoard(container, state, phaseKey);
     case "BETTING":
+      saveKnownPositions(pub);
       return renderBetting(container, state);
     case "PLAYING": {
+      saveKnownPositions(pub);
       if (!pub.currentRound) {
         container.innerHTML = '<div class="card">Manche introuvable.</div>';
         return;
@@ -438,10 +548,14 @@ export function renderHost(container, state) {
       return mod.renderTv(container, state, { callFn, audio });
     }
     case "ROUND_RESULT":
-      return renderBoardWithOverlay(container, state, buildResultOverlay(pub), phaseKey, "board-result-card");
+      return renderResultBoard(container, state, phaseKey);
     case "WHEELS":
-      return renderBoardWithOverlay(container, state, buildWheelOverlay(pub), phaseKey, "board-wheel-card");
+      if (wheelSubStage === "MOVE") {
+        return renderWheelMoveBoard(container, state);
+      }
+      return renderWheelCardBoard(container, state, phaseKey);
     case "VICTORY":
+      saveKnownPositions(pub);
       return renderVictory(container, state);
     default:
       container.innerHTML = '<div class="card">Phase inconnue : ' + escapeHtml(pub.phase) + '</div>';
@@ -470,14 +584,75 @@ function handlePhaseTransition(pub, roomId) {
       audio.playBgm(pub.currentRound.bgm, 0.4);
     }
   } else if (pub.phase === "ROUND_RESULT") {
+    // Prépare l'animation ancienne case -> nouvelle case sur plateau dégagé
+    const cr = pub.currentRound || {};
+    const deltas = (cr.result && cr.result.deltas) || {};
+    const players = getOrderedPlayers(pub);
+    animStartPositions = {};
+    animTargetPositions = {};
+    animDeltaBadges = {};
+
+    players.forEach(p => {
+      const newPos = Number(p.pos || 0);
+      const d = deltas[p.uid] != null
+        ? Number(deltas[p.uid])
+        : (lastKnownPositions[p.uid] != null ? newPos - lastKnownPositions[p.uid] : 0);
+      const oldPos = Math.max(0, Math.min(20, newPos - d));
+      animStartPositions[p.uid] = oldPos;
+      animTargetPositions[p.uid] = newPos;
+      if (d !== 0) {
+        animDeltaBadges[p.uid] = {
+          text: d > 0 ? "+" + d : String(d),
+          cls: d > 0 ? "is-pos" : "is-neg"
+        };
+      }
+      lastKnownPositions[p.uid] = newPos;
+    });
+
     audio.playScoresJingle();
     audio.playBgm(getBoardBgm(pub), 0.35);
+    triggerPawnSlideAnimation();
     startBoardCountdown(RESULT_DISPLAY_MS, () => {
       callFn("advancePhase", { roomId }).catch(() => {});
     });
   } else if (pub.phase === "WHEELS" && pub.activeWheel) {
+    // Prépare la comparaison avant/après la roue (garde les pions à l'ancienne case pendant la lecture)
+    wheelSubStage = "CARD";
+    wheelCardHidden = false;
+    wheelHasMovement = false;
+    animStartPositions = {};
+    animTargetPositions = {};
+    animDeltaBadges = {};
+
+    const w = pub.activeWheel;
+    const effId = w.effect && w.effect.id ? w.effect.id : "";
+    const detailTxt = String(w.detail || "");
+    const players = getOrderedPlayers(pub);
+
+    players.forEach(p => {
+      const newPos = Number(p.pos || 0);
+      const oldPos = lastKnownPositions[p.uid] != null ? lastKnownPositions[p.uid] : newPos;
+      animStartPositions[p.uid] = oldPos;
+      animTargetPositions[p.uid] = newPos;
+
+      const d = newPos - oldPos;
+      if (d !== 0) {
+        wheelHasMovement = true;
+        animDeltaBadges[p.uid] = {
+          text: effId === "swap" ? "⇄ " + (d > 0 ? "+" + d : d) : (d > 0 ? "+" + d : String(d)),
+          cls: d > 0 ? "is-pos" : "is-neg"
+        };
+      } else if (p.uid === w.uid) {
+        if (effId === "shield") animDeltaBadges[p.uid] = { text: "🛡️", cls: "is-neutral" };
+        else if (effId === "double") animDeltaBadges[p.uid] = { text: "×2", cls: "is-neutral" };
+        else if (effId === "brake") animDeltaBadges[p.uid] = { text: "🛑", cls: "is-neg" };
+        else if (effId === "bonusturn") animDeltaBadges[p.uid] = { text: "+1 tour", cls: "is-pos" };
+        else if (/bouclier/i.test(detailTxt)) animDeltaBadges[p.uid] = { text: "🛡️", cls: "is-neutral" };
+      }
+    });
+
     audio.playWheelJingle(pub.activeWheel.type);
-    startWheelCountdown(roomId);
+    startWheelCountdown();
   } else if (pub.phase === "VICTORY") {
     audio.stopBgm();
     audio.playVictoryJingle();
@@ -567,109 +742,127 @@ function renderLobby(container, state) {
   });
 }
 
-// --- 2. PLATEAU 20 ÉCHELONS + OVERLAYS SUPERPOSÉS ---
+// --- 2. PLATEAU 20 ÉCHELONS ---
 
-function buildLaddersHtml(players) {
+function buildLaddersHtml(players, positionMap, deltaMap, showPop) {
   return players.map(p => {
-    const pos = Math.max(0, Math.min(20, Number(p.pos || 0)));
-    const bottomPct = BOARD_SLOT0_PCT + (pos / 20) * (BOARD_SLOT20_PCT - BOARD_SLOT0_PCT);
+    const pos = Math.max(0, Math.min(20, Number(
+      positionMap && positionMap[p.uid] != null ? positionMap[p.uid] : p.pos || 0
+    )));
+    const labelPos = Math.max(0, Math.min(20, Number(p.pos || 0)));
+    const bottomPct = posToBottomPct(pos);
+
     const ladderRaw = "./Party%20game%20assets/Ladder-" + p.color + ".png";
     const pawnRaw = "./Party%20game%20assets/Pion-" + p.color + ".png";
-    const ladderSrc = getTrimmedSpriteUrl(ladderRaw);
-    const pawnSrc = getTrimmedSpriteUrl(pawnRaw);
+    const ladderKey = "L:" + ladderRaw;
+    const pawnKey = "P:" + pawnRaw;
+    const ladderSrc = getTrimmedSpriteUrl(ladderRaw, true);
+    const pawnSrc = getTrimmedSpriteUrl(pawnRaw, false);
+
     const badges =
       (p.shield ? '<img src="assets/ui/badge-shield.png" title="Bouclier" />' : "") +
       (p.doubleMise ? '<img src="assets/ui/badge-double.png" title="Double Mise" />' : "") +
       (p.brake ? '<img src="assets/ui/badge-brake.png" title="Coup de frein" />' : "");
 
+    const deltaInfo = deltaMap && deltaMap[p.uid];
+    const deltaHtml = deltaInfo
+      ? '<div class="pawn-delta-pop ' + deltaInfo.cls + (showPop ? " is-visible" : "") + '">' + escapeHtml(deltaInfo.text) + '</div>'
+      : "";
+
     return '<div class="ladder-col">' +
       '<div class="ladder-track">' +
-        '<img class="ladder-img" data-trim-src="' + escapeHtml(ladderRaw) + '" src="' + ladderSrc + '" alt="Échelle ' + escapeHtml(p.color) + '" />' +
-        '<div class="pawn-wrap" style="bottom:' + bottomPct.toFixed(2) + '%;">' +
+        '<img class="ladder-img" data-trim-key="' + escapeHtml(ladderKey) + '" src="' + ladderSrc + '" alt="Échelle ' + escapeHtml(p.color) + '" />' +
+        '<div class="pawn-wrap" data-uid="' + escapeHtml(p.uid) + '" style="bottom:' + bottomPct.toFixed(2) + '%;">' +
+          deltaHtml +
           '<div class="pawn-badges">' + badges + '</div>' +
-          '<img class="pawn-img" data-trim-src="' + escapeHtml(pawnRaw) + '" src="' + pawnSrc + '" alt="' + escapeHtml(p.pseudo) + '" />' +
+          '<img class="pawn-img" data-trim-key="' + escapeHtml(pawnKey) + '" src="' + pawnSrc + '" alt="' + escapeHtml(p.pseudo) + '" />' +
         '</div>' +
       '</div>' +
-      '<div class="ladder-label" title="' + escapeHtml(p.pseudo) + '">' + escapeHtml(p.pseudo) + ' (' + pos + '/20)</div>' +
+      '<div class="ladder-label" title="' + escapeHtml(p.pseudo) + '">' + escapeHtml(p.pseudo) + ' (' + labelPos + '/20)</div>' +
     '</div>';
   }).join("");
 }
 
-function renderBoardWithOverlay(container, state, overlayHtml, phaseKey, cardId) {
-  const players = getOrderedPlayers(state.pub);
-  const laddersHtml = buildLaddersHtml(players);
-
-  // Ne pas reconstruire la popup si la phase n'a pas changé (conserve l'animation roue et la pause)
-  if (phaseKey === lastRenderedBoardKey && cardId && document.getElementById(cardId)) {
-    const rowEl = container.querySelector(".ladders-row");
-    if (rowEl) {
-      rowEl.setAttribute("data-count", String(players.length));
-      rowEl.innerHTML = laddersHtml;
-    }
-    if (cardId === "board-wheel-card") syncWheelTimerUi();
+function renderChooseGameBoard(container, state, phaseKey) {
+  const pub = state.pub;
+  const players = getOrderedPlayers(pub);
+  const useSideDock = players.length <= 4;
+  const renderKey = phaseKey + "_CHOOSE_" + (useSideDock ? "S" : "B");
+  if (renderKey === lastRenderedBoardKey && document.getElementById("board-choose-dock")) {
     return;
   }
+  lastRenderedBoardKey = renderKey;
 
-  lastRenderedBoardKey = phaseKey;
-  const backdropHtml = overlayHtml
-    ? '<div class="board-overlay-backdrop">' + overlayHtml + '</div>'
-    : "";
-
-  container.innerHTML =
-    '<div class="board-stage">' +
-      '<div class="ladders-row" data-count="' + players.length + '">' + laddersHtml + '</div>' +
-      backdropHtml +
-    '</div>';
-
-  if (cardId === "board-wheel-card") syncWheelTimerUi();
-
-  const skipBtn = document.getElementById("btn-skip-phase");
-  if (skipBtn) {
-    skipBtn.addEventListener("click", () => {
-      skipBtn.disabled = true;
-      clearPhaseTimer();
-      callFn("advancePhase", { roomId: state.roomId });
-    });
-  }
-
-  const pauseBtn = document.getElementById("btn-wheel-pause");
-  if (pauseBtn) {
-    pauseBtn.addEventListener("click", () => {
-      wheelPaused = !wheelPaused;
-      wheelLastTickAt = performance.now();
-      syncWheelTimerUi();
-    });
-  }
-}
-
-function buildChooseGameOverlay(pub) {
   const cr = pub.currentRound || {};
   const active = pub.players && cr.activeUid ? pub.players[cr.activeUid] : null;
   const activeName = active && active.pseudo ? active.pseudo : "Joueur";
   const choices = cr.choices || [];
   const initSec = cr.deadline ? Math.max(0, Math.ceil((cr.deadline - Date.now()) / 1000)) : 10;
+  const laddersHtml = buildLaddersHtml(players, null, null, false);
 
-  const choicesHtml = choices.map(id => {
-    const g = MINIGAME_LIST.find(x => x.id === id);
-    if (!g) return "";
-    return '<div class="choose-game-card">' +
-      '<img src="assets/minigames/' + g.thumb + '" alt="' + escapeHtml(g.name) + '" />' +
-      '<div class="choose-game-title">' + escapeHtml(g.name) + '</div>' +
-    '</div>';
-  }).join("");
+  if (useSideDock) {
+    const cardsHtml = choices.map(id => {
+      const g = MINIGAME_LIST.find(x => x.id === id);
+      if (!g) return "";
+      return '<div class="choose-game-card">' +
+        '<img src="assets/minigames/' + g.thumb + '" alt="' + escapeHtml(g.name) + '" />' +
+        '<div class="choose-game-title">' + escapeHtml(g.name) + '</div>' +
+      '</div>';
+    }).join("");
 
-  return '<div id="board-choose-card" class="arena-panel board-overlay-card">' +
-    '<div class="board-overlay-header">' +
-      '<h2 style="font-family:var(--font-title);color:var(--accent);margin:0;">' +
-        'Tour de ' + escapeHtml(activeName) + ' — Choix du mini-jeu' +
-      '</h2>' +
-      '<span id="board-phase-timer" class="timer-pill board-timer-pill">' + initSec + ' s</span>' +
-    '</div>' +
-    '<div class="choose-game-row">' + choicesHtml + '</div>' +
-  '</div>';
+    container.innerHTML =
+      '<div class="board-stage">' +
+        '<div class="board-main has-side-dock">' +
+          '<div class="ladders-row" data-count="' + players.length + '">' + laddersHtml + '</div>' +
+          '<div id="board-choose-dock" class="choose-side-dock">' +
+            '<div class="board-overlay-header" style="margin-bottom:6px;">' +
+              '<span style="color:var(--accent-2);font-weight:700;font-size:0.85rem;">CHOIX DU MINI-JEU</span>' +
+              '<span id="board-phase-timer" class="timer-pill board-timer-pill">' + initSec + ' s</span>' +
+            '</div>' +
+            '<h2 style="font-family:var(--font-title);color:var(--accent);font-size:1.15rem;margin:0 0 6px;">Tour de ' + escapeHtml(activeName) + '</h2>' +
+            '<div class="choose-game-row">' + cardsHtml + '</div>' +
+            '<p style="color:var(--text-muted);font-size:0.8rem;margin:10px 0 0;">Choisis sur ton téléphone !</p>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+  } else {
+    const chipsHtml = choices.map(id => {
+      const g = MINIGAME_LIST.find(x => x.id === id);
+      if (!g) return "";
+      return '<div class="board-dock-game-chip">' +
+        '<img src="assets/minigames/' + g.thumb + '" alt="' + escapeHtml(g.name) + '" />' +
+        '<span>' + escapeHtml(g.name) + '</span>' +
+      '</div>';
+    }).join("");
+
+    container.innerHTML =
+      '<div class="board-stage">' +
+        '<div class="board-main">' +
+          '<div class="ladders-row" data-count="' + players.length + '">' + laddersHtml + '</div>' +
+        '</div>' +
+        '<div id="board-choose-dock" class="board-bottom-dock">' +
+          '<div class="board-dock-info">' +
+            '<h2 class="board-dock-title">Tour de ' + escapeHtml(activeName) + ' — Choix du mini-jeu</h2>' +
+            '<p class="board-dock-summary">En attente du choix sur le téléphone…</p>' +
+          '</div>' +
+          '<div class="board-dock-thumbs">' + chipsHtml + '</div>' +
+          '<div class="board-dock-actions">' +
+            '<span id="board-phase-timer" class="timer-pill board-timer-pill">' + initSec + ' s</span>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+  }
 }
 
-function buildResultOverlay(pub) {
+function renderResultBoard(container, state, phaseKey) {
+  const pub = state.pub;
+  const players = getOrderedPlayers(pub);
+  const renderKey = phaseKey + "_RESULT";
+  if (renderKey === lastRenderedBoardKey && document.getElementById("board-result-dock")) {
+    return;
+  }
+  lastRenderedBoardKey = renderKey;
+
   const cr = pub.currentRound || {};
   const res = cr.result || { summary: "", deltas: {} };
   const map = pub.players || {};
@@ -682,24 +875,52 @@ function buildResultOverlay(pub) {
     return '<span class="player-pill">' + escapeHtml(pseudo) + ': <strong style="color:' + col + '">' + sign + '</strong></span>';
   }).join("");
 
-  const title = cr.name || "Résultat";
-  const btnLabel = pub.testMode ? "🏠 Retour au Lobby" : "Suivant ➔";
+  const btnLabel = pub.testMode ? "🏠 Lobby" : "Suivant ➔";
   const initSec = Math.ceil(RESULT_DISPLAY_MS / 1000);
+  const posMap = animHasTriggered ? animTargetPositions : animStartPositions;
+  const laddersHtml = buildLaddersHtml(players, posMap, animDeltaBadges, animHasTriggered);
 
-  return '<div id="board-result-card" class="arena-panel board-overlay-card">' +
-    '<div class="board-overlay-header">' +
-      '<h2 style="font-family:var(--font-title);color:var(--accent);margin:0;">' + escapeHtml(title) + '</h2>' +
-      '<span id="board-phase-timer" class="timer-pill board-timer-pill">' + initSec + ' s</span>' +
-    '</div>' +
-    '<p style="font-size:1.2rem;margin:6px 0 14px;">' + escapeHtml(res.summary || "") + '</p>' +
-    '<div class="players-list" style="justify-content:center;">' + rowsHtml + '</div>' +
-    '<button id="btn-skip-phase" class="btn btn-cyan" style="margin-top:16px;" type="button">' + btnLabel + '</button>' +
-  '</div>';
+  container.innerHTML =
+    '<div class="board-stage">' +
+      '<div class="board-main">' +
+        '<div class="ladders-row" data-count="' + players.length + '">' + laddersHtml + '</div>' +
+      '</div>' +
+      '<div id="board-result-dock" class="board-bottom-dock">' +
+        '<div class="board-dock-info">' +
+          '<h2 class="board-dock-title">' + escapeHtml(cr.name || "Résultat") + '</h2>' +
+          '<p class="board-dock-summary">' + escapeHtml(res.summary || "") + '</p>' +
+          '<div class="board-dock-deltas">' + rowsHtml + '</div>' +
+        '</div>' +
+        '<div class="board-dock-actions">' +
+          '<span id="board-phase-timer" class="timer-pill board-timer-pill">' + initSec + ' s</span>' +
+          '<button id="btn-skip-phase" class="btn btn-cyan" type="button">' + btnLabel + '</button>' +
+        '</div>' +
+      '</div>' +
+    '</div>';
+
+  const skipBtn = document.getElementById("btn-skip-phase");
+  if (skipBtn) {
+    skipBtn.addEventListener("click", () => {
+      skipBtn.disabled = true;
+      clearPhaseTimer();
+      callFn("advancePhase", { roomId: state.roomId });
+    });
+  }
 }
 
-function buildWheelOverlay(pub) {
+function renderWheelCardBoard(container, state, phaseKey) {
+  const pub = state.pub;
   const w = pub.activeWheel;
-  if (!w) return "";
+  if (!w) return;
+
+  const renderKey = phaseKey + "_WCARD";
+  if (renderKey === lastRenderedBoardKey && document.getElementById("board-wheel-card")) {
+    syncWheelTimerUi();
+    return;
+  }
+  lastRenderedBoardKey = renderKey;
+
+  const players = getOrderedPlayers(pub);
   const typeMeta = WHEEL_TYPE_META[w.type] || WHEEL_TYPE_META.event;
   const eff = w.effect || {};
   const details = WHEEL_EFFECT_DETAILS[eff.id] || {
@@ -707,50 +928,136 @@ function buildWheelOverlay(pub) {
     rule: eff.desc || "Effet spécial appliqué immédiatement sur la partie.",
     note: ""
   };
-  const player = pub.players && w.uid ? pub.players[w.uid] : null;
-  const pawnSrc = player ? getTrimmedSpriteUrl("./Party%20game%20assets/Pion-" + player.color + ".png") : "";
+  const targetPlayer = pub.players && w.uid ? pub.players[w.uid] : null;
+  const pawnRaw = targetPlayer ? "./Party%20game%20assets/Pion-" + targetPlayer.color + ".png" : "";
+  const pawnKey = pawnRaw ? "P:" + pawnRaw : "";
+  const pawnSrc = pawnRaw ? getTrimmedSpriteUrl(pawnRaw, false) : "";
   const remainingWheels = Array.isArray(pub.wheelQueue) ? pub.wheelQueue.length : 0;
-  const btnLabel = pub.testMode ? "🏠 Retour au Lobby" : "Continuer ➔";
   const initSec = Math.max(0, Math.ceil(wheelRemainingMs / 1000));
+  const laddersHtml = buildLaddersHtml(players, animStartPositions, null, false);
 
-  return '<div id="board-wheel-card" class="arena-panel board-overlay-card wheel-overlay-card ' + typeMeta.cls + '">' +
-    '<div class="wheel-overlay-grid">' +
-      '<div class="wheel-visual-col">' +
-        '<span class="wheel-type-badge ' + typeMeta.cls + '">' + typeMeta.label + '</span>' +
-        '<img class="wheel-img" src="assets/ui/' + typeMeta.img + '" alt="Roue ' + escapeHtml(w.type) + '" />' +
-        '<div class="wheel-player-pill">' +
-          (pawnSrc ? '<img data-trim-src="' + escapeHtml("./Party%20game%20assets/Pion-" + player.color + ".png") + '" src="' + pawnSrc + '" alt="" />' : "") +
-          '<span>' + escapeHtml(w.pseudo || "Joueur") + '</span>' +
+  container.innerHTML =
+    '<div class="board-stage">' +
+      '<div class="board-main">' +
+        '<div class="ladders-row" data-count="' + players.length + '">' + laddersHtml + '</div>' +
+        '<div id="wheel-backdrop" class="board-overlay-backdrop">' +
+          '<div id="board-wheel-card" class="arena-panel board-overlay-card wheel-overlay-card ' + typeMeta.cls + '">' +
+            '<div class="wheel-overlay-grid">' +
+              '<div class="wheel-visual-col">' +
+                '<span class="wheel-type-badge ' + typeMeta.cls + '">' + typeMeta.label + '</span>' +
+                '<img class="wheel-img" src="assets/ui/' + typeMeta.img + '" alt="Roue ' + escapeHtml(w.type) + '" />' +
+                '<div class="wheel-player-pill">' +
+                  (pawnSrc ? '<img data-trim-key="' + escapeHtml(pawnKey) + '" src="' + pawnSrc + '" alt="" />' : "") +
+                  '<span>' + escapeHtml(w.pseudo || "Joueur") + '</span>' +
+                '</div>' +
+              '</div>' +
+              '<div class="wheel-info-col">' +
+                '<div class="wheel-effect-head">' +
+                  '<h2 class="wheel-effect-title">' + escapeHtml(eff.label || "Effet spécial") + '</h2>' +
+                  '<span class="wheel-tag-pill">' + escapeHtml(details.tag) + '</span>' +
+                '</div>' +
+                '<div class="wheel-detail-box">' +
+                  '<div class="wheel-box-label">Ce qui vient de se passer</div>' +
+                  '<p class="wheel-detail-text">' + escapeHtml(w.detail || eff.desc || "") + '</p>' +
+                '</div>' +
+                '<div class="wheel-explain-box">' +
+                  '<div class="wheel-box-label">Règle détaillée</div>' +
+                  '<p class="wheel-explain-text">' + escapeHtml(details.rule) + '</p>' +
+                  (details.note ? '<p class="wheel-note-text">ℹ️ ' + escapeHtml(details.note) + '</p>' : "") +
+                '</div>' +
+                (remainingWheels > 0
+                  ? '<p class="wheel-queue-hint">⏳ Encore ' + remainingWheels + ' autre' + (remainingWheels > 1 ? "s" : "") + ' roue' + (remainingWheels > 1 ? "s" : "") + ' en attente après celle-ci.</p>'
+                  : "") +
+              '</div>' +
+            '</div>' +
+            '<div class="wheel-progress-track">' +
+              '<div id="wheel-progress-fill" class="wheel-progress-fill"></div>' +
+            '</div>' +
+            '<div class="wheel-actions-row">' +
+              '<span id="board-phase-timer" class="timer-pill board-timer-pill">' + initSec + ' s</span>' +
+              '<button id="btn-wheel-peek" class="btn btn-ghost" type="button">👁 Voir l\'échelle</button>' +
+              '<button id="btn-wheel-pause" class="btn btn-ghost" type="button">⏸ Pause</button>' +
+              '<button id="btn-skip-phase" class="btn btn-cyan" type="button">Voir le déplacement ➔</button>' +
+            '</div>' +
+          '</div>' +
         '</div>' +
       '</div>' +
-      '<div class="wheel-info-col">' +
-        '<div class="wheel-effect-head">' +
-          '<h2 class="wheel-effect-title">' + escapeHtml(eff.label || "Effet spécial") + '</h2>' +
-          '<span class="wheel-tag-pill">' + escapeHtml(details.tag) + '</span>' +
+      '<div id="wheel-peek-dock" class="board-bottom-dock" style="display:none;">' +
+        '<div class="board-dock-info">' +
+          '<h2 class="board-dock-title">' + typeMeta.label + ' — ' + escapeHtml(eff.label || "") + '</h2>' +
+          '<p class="board-dock-summary">' + escapeHtml(w.detail || eff.desc || "") + '</p>' +
         '</div>' +
-        '<div class="wheel-detail-box">' +
-          '<div class="wheel-box-label">Ce qui vient de se passer</div>' +
-          '<p class="wheel-detail-text">' + escapeHtml(w.detail || eff.desc || "") + '</p>' +
+        '<div class="board-dock-actions">' +
+          '<button id="btn-wheel-unpeek" class="btn btn-ghost" type="button">📋 Réafficher</button>' +
+          '<button id="btn-wheel-go-move" class="btn btn-cyan" type="button">Déplacer ➔</button>' +
         '</div>' +
-        '<div class="wheel-explain-box">' +
-          '<div class="wheel-box-label">Règle détaillée</div>' +
-          '<p class="wheel-explain-text">' + escapeHtml(details.rule) + '</p>' +
-          (details.note ? '<p class="wheel-note-text">ℹ️ ' + escapeHtml(details.note) + '</p>' : "") +
-        '</div>' +
-        (remainingWheels > 0
-          ? '<p class="wheel-queue-hint">⏳ Encore ' + remainingWheels + ' autre' + (remainingWheels > 1 ? "s" : "") + ' roue' + (remainingWheels > 1 ? "s" : "") + ' en attente après celle-ci.</p>'
-          : "") +
       '</div>' +
-    '</div>' +
-    '<div class="wheel-progress-track">' +
-      '<div id="wheel-progress-fill" class="wheel-progress-fill"></div>' +
-    '</div>' +
-    '<div class="wheel-actions-row">' +
-      '<span id="board-phase-timer" class="timer-pill board-timer-pill">' + initSec + ' s</span>' +
-      '<button id="btn-wheel-pause" class="btn btn-ghost" type="button">⏸ Pause</button>' +
-      '<button id="btn-skip-phase" class="btn btn-cyan" type="button">' + btnLabel + '</button>' +
-    '</div>' +
-  '</div>';
+    '</div>';
+
+  syncWheelTimerUi();
+
+  document.getElementById("btn-wheel-pause")?.addEventListener("click", () => {
+    wheelPaused = !wheelPaused;
+    wheelLastTickAt = performance.now();
+    syncWheelTimerUi();
+  });
+
+  document.getElementById("btn-wheel-peek")?.addEventListener("click", () => {
+    wheelCardHidden = true;
+    syncWheelTimerUi();
+  });
+
+  document.getElementById("btn-wheel-unpeek")?.addEventListener("click", () => {
+    wheelCardHidden = false;
+    syncWheelTimerUi();
+  });
+
+  document.getElementById("btn-skip-phase")?.addEventListener("click", () => {
+    enterWheelMoveStage();
+  });
+
+  document.getElementById("btn-wheel-go-move")?.addEventListener("click", () => {
+    enterWheelMoveStage();
+  });
+}
+
+function renderWheelMoveBoard(container, state) {
+  const pub = state.pub;
+  const w = pub.activeWheel || {};
+  const eff = w.effect || {};
+  const typeMeta = WHEEL_TYPE_META[w.type] || WHEEL_TYPE_META.event;
+  const players = getOrderedPlayers(pub);
+  const posMap = animHasTriggered ? animTargetPositions : animStartPositions;
+  const laddersHtml = buildLaddersHtml(players, posMap, animDeltaBadges, animHasTriggered);
+  const btnLabel = pub.testMode ? "🏠 Lobby" : "Suivant ➔";
+  const initSec = Math.ceil((wheelHasMovement ? WHEEL_MOVE_MS : WHEEL_BADGE_MS) / 1000);
+
+  container.innerHTML =
+    '<div class="board-stage">' +
+      '<div class="board-main">' +
+        '<div class="ladders-row" data-count="' + players.length + '">' + laddersHtml + '</div>' +
+      '</div>' +
+      '<div id="wheel-move-dock" class="board-bottom-dock">' +
+        '<div class="board-dock-info">' +
+          '<h2 class="board-dock-title">' + typeMeta.label + ' — ' + escapeHtml(eff.label || "Effet appliqué") + '</h2>' +
+          '<p class="board-dock-summary">' + escapeHtml(w.detail || eff.desc || "") + '</p>' +
+        '</div>' +
+        '<div class="board-dock-actions">' +
+          '<span id="board-phase-timer" class="timer-pill board-timer-pill">' + initSec + ' s</span>' +
+          '<button id="btn-skip-phase" class="btn btn-cyan" type="button">' + btnLabel + '</button>' +
+        '</div>' +
+      '</div>' +
+    '</div>';
+
+  const skipBtn = document.getElementById("btn-skip-phase");
+  if (skipBtn) {
+    skipBtn.addEventListener("click", () => {
+      skipBtn.disabled = true;
+      clearPhaseTimer();
+      saveKnownPositions(pub);
+      callFn("advancePhase", { roomId: state.roomId });
+    });
+  }
 }
 
 // --- 3. PARIS & VICTOIRE ---
