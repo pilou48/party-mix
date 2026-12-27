@@ -14,6 +14,12 @@
             ".write": false
           }
         },
+        "live": {
+          "$roundId": {
+            ".read": "auth != null",
+            ".write": "auth != null && root.child('party-game-room').child($roomId).child('public').child('phase').val() === 'PLAYING' && root.child('party-game-room').child($roomId).child('public').child('currentRound').child('activeUid').val() === auth.uid && root.child('party-game-room').child($roomId).child('public').child('currentRound').child('roundId').val() === $roundId"
+          }
+        },
         "private": {
           "$uid": {
             ".read": "auth != null && auth.uid === $uid",
