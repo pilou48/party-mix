@@ -1,0 +1,17 @@
+{
+  "name": "sbeul-party-functions",
+  "description": "Backend autoritaire Sbeul Party (Firebase Cloud Functions v2 + RTDB)",
+  "scripts": {
+    "serve": "firebase emulators:start --only functions,database",
+    "deploy": "firebase deploy --only functions,database"
+  },
+  "engines": {
+    "node": "20"
+  },
+  "main": "index.js",
+  "dependencies": {
+    "firebase-admin": "^12.6.0",
+    "firebase-functions": "^6.0.1"
+  },
+  "private": true
+}
