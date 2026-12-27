@@ -4,7 +4,7 @@
 
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
 import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
-import { getDatabase, ref, onValue, off } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
+import { getDatabase, ref, onValue, off, set } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-database.js";
 import { getFunctions, httpsCallable } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-functions.js";
 
 const firebaseConfig = {
@@ -23,7 +23,7 @@ export const db = getDatabase(app);
 export const functions = getFunctions(app, "europe-west1");
 export const ROOMS_ROOT = "party-game-room";
 
-export { ref, onValue, off };
+export { ref, onValue, off, set };
 
 /**
  * Connecte l'utilisateur en anonyme (persistant sur le navigateur pour la reconnexion auto).
@@ -57,7 +57,7 @@ export async function callFn(name, data = {}) {
     const res = await fn(data);
     return res.data;
   } catch (err) {
-    const msg = err?.message || "Erreur serveur";
+    const msg = (err && err.message) ? err.message : "Erreur serveur";
     showToast(`⚠️ ${msg}`);
     console.error(`[callFn:${name}]`, err);
     throw err;
