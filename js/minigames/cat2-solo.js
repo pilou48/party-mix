@@ -4,18 +4,21 @@
 
 import { db, ref, onValue, off, set, ROOMS_ROOT } from "../firebase-init.js";
 
-// --- Constantes Flappy Climb (spec v2.7) ---
+// --- Constantes Flappy Climb (réglages rapides sprites & hitboxes) ---
 const FLAPPY_W = 360;
 const FLAPPY_H = 480;
-const FLAPPY_BIRD_X = 0.22;     // Position horizontale normalisée
-const FLAPPY_BIRD_R = 0.026;    // Rayon hitbox (légèrement permissif)
-const FLAPPY_PIPE_W = 0.14;     // Largeur obstacle normalisée
-const FLAPPY_PIPE_GAP = 0.30;   // Ouverture = 30 % de la hauteur
-const FLAPPY_PIPE_SPEED = 0.38; // Largeurs d'écran / s
-const FLAPPY_GRAVITY = 1.6;     // Hauteurs d'écran / s²
-const FLAPPY_FLAP_VY = -0.55;   // Impulsion verticale = 0.55 hauteur d'écran / s
-const FLAPPY_INTERVAL = 1.6;    // 1 obstacle toutes les 1.6 s
-const FLAPPY_TARGET = 10;       // 10 obstacles à franchir
+const FLAPPY_BIRD_X = 0.22;         // Position horizontale normalisée
+const FLAPPY_BIRD_MAX_H = 0.10;     // Hauteur visible max du pion (% hauteur canvas)
+const FLAPPY_BIRD_MAX_W = 0.12;     // Largeur visible max du pion (% largeur canvas)
+const FLAPPY_HITBOX_SCALE = 0.90;   // < 1 = plus permissif, > 1 = plus strict
+const FLAPPY_PIPE_W = 0.15;         // Largeur obstacle visible (% largeur canvas)
+const FLAPPY_PIPE_GAP = 0.31;       // Ouverture = 31 % de la hauteur
+const FLAPPY_PIPE_SPEED = 0.38;     // Largeurs d'écran / s
+const FLAPPY_GRAVITY = 1.6;         // Hauteurs d'écran / s²
+const FLAPPY_FLAP_VY = -0.55;       // Impulsion verticale = 0.55 hauteur d'écran / s
+const FLAPPY_INTERVAL = 1.6;        // 1 obstacle toutes les 1.6 s
+const FLAPPY_TARGET = 10;           // 10 obstacles à franchir
+const FLAPPY_DEBUG_HITBOX = false;  // Passer à true pour afficher les hitboxes
 
 let loopId = null;
 let memTimer = null;
@@ -46,57 +49,195 @@ function stopLoops() {
   flappyCurrent = null;
 }
 
+/**
+ * Calcule une seule fois la boîte englobante des pixels visibles (ignore les marges transparentes).
+ */
+function ensureTrimmedCrop(entry) {
+  const img = entry.img;
+  if (!img.complete || img.naturalWidth === 0) return null;
+  if (entry.checked) return entry.crop;
+  entry.checked = true;
+
+  const natW = img.naturalWidth;
+  const natH = img.naturalHeight;
+  const fallback = { sx: 0, sy: 0, sw: natW, sh: natH };
+
+  try {
+    const maxScan = 256;
+    const scale = Math.min(1, maxScan / Math.max(natW, natH));
+    const sw = Math.max(1, Math.round(natW * scale));
+    const sh = Math.max(1, Math.round(natH * scale));
+    const tmp = document.createElement("canvas");
+    tmp.width = sw;
+    tmp.height = sh;
+    const tctx = tmp.getContext("2d");
+    tctx.drawImage(img, 0, 0, sw, sh);
+    const data = tctx.getImageData(0, 0, sw, sh).data;
+
+    let minX = sw, minY = sh, maxX = -1, maxY = -1;
+    for (let y = 0; y < sh; y++) {
+      for (let x = 0; x < sw; x++) {
+        const a = data[(y * sw + x) * 4 + 3];
+        if (a > 40) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+
+    if (maxX >= minX && maxY >= minY) {
+      const rx = natW / sw;
+      const ry = natH / sh;
+      const sx = Math.max(0, Math.floor(minX * rx));
+      const sy = Math.max(0, Math.floor(minY * ry));
+      const cw = Math.min(natW - sx, Math.ceil((maxX - minX + 1) * rx));
+      const ch = Math.min(natH - sy, Math.ceil((maxY - minY + 1) * ry));
+      if (cw >= 8 && ch >= 8) {
+        entry.crop = { sx, sy, sw: cw, sh: ch };
+        return entry.crop;
+      }
+    }
+  } catch (err) {
+    // Fallback transparent si lecture pixel bloquée (ex. file:// local)
+  }
+
+  entry.crop = fallback;
+  return entry.crop;
+}
+
 function getFlappyAssets(pawnColor) {
   if (!flappyImages.obstacle) {
     const img = new Image();
     img.src = "assets/minigames/flappy-obstacle.png";
-    flappyImages.obstacle = img;
+    flappyImages.obstacle = { img, crop: null, checked: false };
   }
   const key = "pawn_" + pawnColor;
   if (!flappyImages[key]) {
     const img = new Image();
     img.src = "./Party%20game%20assets/Pion-" + pawnColor + ".png";
-    flappyImages[key] = img;
+    flappyImages[key] = { img, crop: null, checked: false };
   }
-  return { obstacle: flappyImages.obstacle, pawn: flappyImages[key] };
+
+  const obs = flappyImages.obstacle;
+  const pawn = flappyImages[key];
+  ensureTrimmedCrop(obs);
+  ensureTrimmedCrop(pawn);
+  return { obs, pawn };
+}
+
+/**
+ * Dimensions de rendu et rayon de hitbox du pion (partagés entre dessin et collision).
+ */
+function getBirdMetrics(pawnColor) {
+  const { pawn } = getFlappyAssets(pawnColor);
+  const maxW = FLAPPY_BIRD_MAX_W * FLAPPY_W;
+  const maxH = FLAPPY_BIRD_MAX_H * FLAPPY_H;
+  let drawW = 32;
+  let drawH = maxH;
+
+  if (pawn.crop && pawn.crop.sw > 0 && pawn.crop.sh > 0) {
+    const ratio = pawn.crop.sw / pawn.crop.sh;
+    drawH = maxH;
+    drawW = drawH * ratio;
+    if (drawW > maxW) {
+      drawW = maxW;
+      drawH = drawW / ratio;
+    }
+  }
+
+  const r = (drawW + drawH) * 0.20 * FLAPPY_HITBOX_SCALE;
+  return { img: pawn.img, crop: pawn.crop, drawW, drawH, r };
+}
+
+/**
+ * Collision cercle vs rectangle en pixels exacts (plus juste sur les coins que rect-vs-rect).
+ */
+function circleRectHit(cx, cy, r, rx, ry, rw, rh) {
+  const nearX = Math.max(rx, Math.min(cx, rx + rw));
+  const nearY = Math.max(ry, Math.min(cy, ry + rh));
+  const dx = cx - nearX;
+  const dy = cy - nearY;
+  return (dx * dx + dy * dy) < (r * r);
 }
 
 function drawFlappyFrame(ctx, view, pawnColor, timeNow) {
   const W = FLAPPY_W;
   const H = FLAPPY_H;
-  const assets = getFlappyAssets(pawnColor);
+  const { obs } = getFlappyAssets(pawnColor);
+  const bird = getBirdMetrics(pawnColor);
 
-  // Fond ciel nocturne / dégradé doux si l'image parente est masquée
+  // Fond ciel nocturne
   const grad = ctx.createLinearGradient(0, 0, 0, H);
-  grad.addColorStop(0, "rgba(18, 28, 58, 0.85)");
-  grad.addColorStop(1, "rgba(32, 58, 96, 0.85)");
+  grad.addColorStop(0, "#121c3a");
+  grad.addColorStop(1, "#203a60");
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, W, H);
 
-  // Lignes de repère discrètes
-  ctx.fillStyle = "rgba(255, 255, 255, 0.06)";
+  // Lignes de défilement au sol
+  ctx.fillStyle = "rgba(255, 255, 255, 0.08)";
   for (let i = 0; i < 6; i++) {
-    const sx = ((i * 90) - ((timeNow * 0.025) % 90));
-    ctx.fillRect(sx, H - 14, 48, 6);
+    const sx = (i * 90) - ((timeNow * 0.06) % 90);
+    ctx.fillRect(sx, H - 14, 48, 5);
   }
 
-  // Obstacles
+  // Obstacles (pile de PQ recadrée, répétée verticalement sans déformation)
   const pipes = view.pipes || [];
+  const pw = FLAPPY_PIPE_W * W;
+  const hasObs = obs.crop && obs.img.complete && obs.img.naturalWidth > 0;
+
   for (let i = 0; i < pipes.length; i++) {
     const p = pipes[i];
     const px = p.x * W;
-    const pw = FLAPPY_PIPE_W * W;
-    const topH = p.topH * H;
+    const topH = Math.max(0, p.topH * H);
     const botY = (p.topH + p.gap) * H;
-    const botH = H - botY;
+    const botH = Math.max(0, H - botY);
 
-    if (assets.obstacle.complete && assets.obstacle.naturalWidth > 0) {
-      ctx.save();
-      ctx.translate(px + pw / 2, topH / 2);
-      ctx.scale(1, -1);
-      ctx.drawImage(assets.obstacle, -pw / 2, -topH / 2, pw, topH);
-      ctx.restore();
-      ctx.drawImage(assets.obstacle, px, botY, pw, botH);
+    if (hasObs) {
+      let tileH = pw * (obs.crop.sh / obs.crop.sw);
+      if (!isFinite(tileH) || tileH < 12) tileH = pw;
+
+      // Tuyau haut (inversé verticalement, collé contre topH)
+      if (topH > 0) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(px, 0, pw, topH);
+        ctx.clip();
+        for (let y = topH - tileH; y > -tileH; y -= tileH) {
+          ctx.save();
+          ctx.translate(px + pw / 2, y + tileH / 2);
+          ctx.scale(1, -1);
+          ctx.drawImage(
+            obs.img,
+            obs.crop.sx, obs.crop.sy, obs.crop.sw, obs.crop.sh,
+            -pw / 2, -tileH / 2, pw, tileH
+          );
+          ctx.restore();
+        }
+        ctx.restore();
+      }
+
+      // Tuyau bas (droit, collé contre botY)
+      if (botH > 0) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(px, botY, pw, botH);
+        ctx.clip();
+        for (let y = botY; y < H; y += tileH) {
+          ctx.drawImage(
+            obs.img,
+            obs.crop.sx, obs.crop.sy, obs.crop.sw, obs.crop.sh,
+            px, y, pw, tileH
+          );
+        }
+        ctx.restore();
+      }
+
+      // Fin liseré de repère exact sur les lèvres de l'ouverture
+      ctx.fillStyle = "rgba(255, 214, 102, 0.85)";
+      if (topH >= 3) ctx.fillRect(px, topH - 3, pw, 3);
+      if (botH >= 3) ctx.fillRect(px, botY, pw, 3);
     } else {
       ctx.fillStyle = "#f7fafc";
       ctx.strokeStyle = "#2d3748";
@@ -106,32 +247,55 @@ function drawFlappyFrame(ctx, view, pawnColor, timeNow) {
       ctx.fillRect(px, botY, pw, botH);
       ctx.strokeRect(px, botY, pw, botH);
     }
+
+    if (FLAPPY_DEBUG_HITBOX) {
+      ctx.fillStyle = "rgba(255, 60, 60, 0.25)";
+      ctx.strokeStyle = "#ff3c3c";
+      ctx.lineWidth = 2;
+      ctx.fillRect(px, 0, pw, topH);
+      ctx.strokeRect(px, 0, pw, topH);
+      ctx.fillRect(px, botY, pw, botH);
+      ctx.strokeRect(px, botY, pw, botH);
+    }
   }
 
-  // Personnage (Pion du joueur actif)
+  // Pion du joueur actif (recadré, proportions conservées)
   const bx = FLAPPY_BIRD_X * W;
   const by = (view.y != null ? view.y : 0.45) * H;
-  const bSize = H * 0.088;
-  const tilt = Math.max(-0.45, Math.min(1.05, (view.vy || 0) * 1.1));
+  const tilt = Math.max(-0.40, Math.min(0.95, (view.vy || 0) * 1.0));
 
   ctx.save();
   ctx.translate(bx, by);
   ctx.rotate(tilt);
-  if (assets.pawn.complete && assets.pawn.naturalWidth > 0) {
-    ctx.drawImage(assets.pawn, -bSize / 2, -bSize / 2, bSize, bSize);
+  if (bird.crop && bird.img.complete && bird.img.naturalWidth > 0) {
+    ctx.drawImage(
+      bird.img,
+      bird.crop.sx, bird.crop.sy, bird.crop.sw, bird.crop.sh,
+      -bird.drawW / 2, -bird.drawH / 2, bird.drawW, bird.drawH
+    );
   } else {
     ctx.fillStyle = "#ff9f1c";
     ctx.strokeStyle = "#111";
     ctx.lineWidth = 3;
     ctx.beginPath();
-    ctx.arc(0, 0, FLAPPY_BIRD_R * H, 0, Math.PI * 2);
+    ctx.arc(0, 0, bird.r, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
   }
   ctx.restore();
 
-  // Sol & plafond discrets
-  ctx.fillStyle = "rgba(255, 159, 28, 0.55)";
+  if (FLAPPY_DEBUG_HITBOX) {
+    ctx.fillStyle = "rgba(0, 255, 136, 0.28)";
+    ctx.strokeStyle = "#00ff88";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(bx, by, bird.r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  // Sol & plafond discrets (limites de mort)
+  ctx.fillStyle = "rgba(255, 159, 28, 0.7)";
   ctx.fillRect(0, 0, W, 4);
   ctx.fillRect(0, H - 4, W, 4);
 }
@@ -191,7 +355,7 @@ export function renderTv(container, state, { callFn, audio }) {
             '</div>' +
             '<div id="tv-flappy-score" class="timer-pill" style="margin:0;font-size:2rem;">0 / ' + FLAPPY_TARGET + '</div>' +
           '</div>' +
-          '<div id="tv-flappy-box" class="flappy-stage-box">' +
+          '<div id="tv-flappy-box" class="flappy-stage-box flappy-stage-box-tv">' +
             '<canvas id="tv-flappy-canvas" class="flappy-canvas-tv" width="' + FLAPPY_W + '" height="' + FLAPPY_H + '"></canvas>' +
             '<div id="tv-flappy-sab" class="flappy-sab-banner hidden"></div>' +
             '<div id="tv-flappy-overlay" class="flappy-overlay">' +
@@ -253,7 +417,6 @@ export function renderTv(container, state, { callFn, audio }) {
         view.y = 0.45 + Math.sin(now * 0.005) * 0.025;
         view.vy = 0;
       } else if (snap.status === "PLAYING") {
-        // Extrapolation légère entre snapshots pour 60 fps ultra-fluide sans dérive
         const dt = Math.min(0.10, Math.max(0, (now - flappyTvSnapAt) / 1000));
         view.y = Math.max(0, Math.min(1, view.y + view.vy * dt + 0.5 * FLAPPY_GRAVITY * dt * dt));
         view.vy = view.vy + FLAPPY_GRAVITY * dt;
@@ -476,7 +639,7 @@ export function renderMobile(container, state, { callFn, audio }) {
           '<strong style="font-family:var(--font-title);">Flappy Climb</strong>' +
           '<strong id="flappy-score" style="color:var(--accent);font-family:var(--font-title);font-size:1.25rem;">0 / ' + FLAPPY_TARGET + '</strong>' +
         '</div>' +
-        '<div id="mob-flappy-box" class="flappy-stage-box">' +
+        '<div id="mob-flappy-box" class="flappy-stage-box flappy-stage-box-mob">' +
           '<canvas id="flappy-canvas" class="flappy-canvas-mob" width="' + FLAPPY_W + '" height="' + FLAPPY_H + '"></canvas>' +
           '<div id="mob-flappy-sab" class="flappy-sab-banner hidden"></div>' +
           '<div id="mob-flappy-overlay" class="flappy-overlay">' +
@@ -485,9 +648,7 @@ export function renderMobile(container, state, { callFn, audio }) {
             '<button id="btn-flappy-ready" class="btn btn-success" style="font-size:1.3rem;padding:16px 34px;">🚀 PRÊT !</button>' +
           '</div>' +
         '</div>' +
-        '<button id="btn-flappy-tap" class="flappy-tap-btn hidden" type="button">' +
-          '<img src="assets/minigames/btn-flappy-tap.png" alt="TAP" onerror="this.outerHTML=\'<span class=&quot;btn&quot; style=&quot;width:100%;&quot;>⬆️ TAP !</span>\'" />' +
-        '</button>' +
+        '<button id="btn-flappy-tap" class="flappy-tap-btn hidden" type="button">⬆️ TAP !</button>' +
       '</div>';
 
     const canvas = document.getElementById("flappy-canvas");
@@ -530,7 +691,6 @@ export function renderMobile(container, state, { callFn, audio }) {
       }).catch(() => {});
     };
 
-    // Publication immédiate de l'état WAITING pour la TV
     pushLive(true);
 
     const doFlap = (e) => {
@@ -585,7 +745,6 @@ export function renderMobile(container, state, { callFn, audio }) {
           audio.playSfx("buzz");
           overlay.innerHTML = '<div class="flappy-countdown" style="color:var(--success);">GO !</div>';
           pushLive(true);
-          // Décollage immédiat avec une légère impulsion pour éviter une chute sèche
           setTimeout(() => {
             if (!flappyCurrent || flappyCurrent.ended) return;
             overlay.classList.add("hidden");
@@ -629,6 +788,11 @@ export function renderMobile(container, state, { callFn, audio }) {
           changed = true;
         }
 
+        const bird = getBirdMetrics(pawnColor);
+        const bx = FLAPPY_BIRD_X * FLAPPY_W;
+        const by = flappyCurrent.y * FLAPPY_H;
+        const pw = FLAPPY_PIPE_W * FLAPPY_W;
+
         for (let i = flappyCurrent.pipes.length - 1; i >= 0; i--) {
           const p = flappyCurrent.pipes[i];
           p.x -= FLAPPY_PIPE_SPEED * dt;
@@ -645,10 +809,13 @@ export function renderMobile(container, state, { callFn, audio }) {
             }
           }
 
-          // Collision obstacle (coordonnées normalisées)
-          const hitX = (FLAPPY_BIRD_X + FLAPPY_BIRD_R * 0.7 > p.x) && (FLAPPY_BIRD_X - FLAPPY_BIRD_R * 0.7 < p.x + FLAPPY_PIPE_W);
-          const hitY = (flappyCurrent.y - FLAPPY_BIRD_R < p.topH) || (flappyCurrent.y + FLAPPY_BIRD_R > p.topH + p.gap);
-          if (hitX && hitY) {
+          const px = p.x * FLAPPY_W;
+          const topH = p.topH * FLAPPY_H;
+          const botY = (p.topH + p.gap) * FLAPPY_H;
+          const hitTop = circleRectHit(bx, by, bird.r, px, 0, pw, topH);
+          const hitBot = circleRectHit(bx, by, bird.r, px, botY, pw, FLAPPY_H - botY);
+
+          if (hitTop || hitBot) {
             drawFlappyFrame(ctx, flappyCurrent, pawnColor, now);
             finishGame(false);
             return;
@@ -659,7 +826,7 @@ export function renderMobile(container, state, { callFn, audio }) {
           }
         }
 
-        if (flappyCurrent.y - FLAPPY_BIRD_R < 0 || flappyCurrent.y + FLAPPY_BIRD_R > 1) {
+        if (by - bird.r < 0 || by + bird.r > FLAPPY_H) {
           drawFlappyFrame(ctx, flappyCurrent, pawnColor, now);
           finishGame(false);
           return;
