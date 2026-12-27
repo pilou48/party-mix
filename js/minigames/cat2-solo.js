@@ -767,11 +767,28 @@ export function renderTv(container, state, { callFn, audio }) {
         if (memRevealFinishSent) return;
         memRevealFinishSent = true;
         clearMemoryTimers();
-        callFn("submitAction", { roomId: state.roomId, type: "FINISH_REVEAL" }).catch(() => {
-          memRevealFinishSent = false;
-        });
-      };
+        const timerEl = document.getElementById("tv-mem-reveal-timer");
+        const nextBtnEl = document.getElementById("btn-mem-next");
+        if (timerEl) timerEl.textContent = "⏳";
+        if (nextBtnEl) nextBtnEl.disabled = true;
 
+        callFn("submitAction", { roomId: state.roomId, type: "FINISH_REVEAL" })
+          .then((res) => {
+            if (!res || res.phase !== "ROUND_RESULT") {
+              setTimeout(() => {
+                if (!document.getElementById("tv-mem-reveal")) return;
+                memRevealFinishSent = false;
+                const b = document.getElementById("btn-mem-next");
+                if (b) b.disabled = false;
+              }, 600);
+            }
+          })
+          .catch(() => {
+            memRevealFinishSent = false;
+            const b = document.getElementById("btn-mem-next");
+            if (b) b.disabled = false;
+          });
+      };
       const nextBtn = document.getElementById("btn-mem-next");
       if (nextBtn) {
         nextBtn.addEventListener("click", () => {
