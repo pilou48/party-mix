@@ -24,8 +24,17 @@ const FLAPPY_DEBUG_HITBOX = false;  // Passer à true pour afficher les hitboxes
 const REFLEX_FLASH_MS = 450;        // Durée d'affichage du faux flash orange
 const REFLEX_AUTO_GO_MS = 15000;    // Déclenchement auto du vert après 15 s
 
+// --- Constantes Mémoire 9 Cartes ---
+const MEM_MEMORIZE_MS = 12000;      // Temps de mémorisation
+const MEM_REVEAL_MS = 6000;         // Durée par défaut de la révélation
+
 let loopId = null;
 let memTimer = null;
+let memRevealTimer = null;
+let memCountdownInterval = null;
+let memRevealFinishSent = false;
+let memRevealSoundPlayed = false;
+let memSubmitPending = false;
 let memSelected = [];
 let calcInput = "";
 let activeRoundId = null;
@@ -73,9 +82,15 @@ function ensureServerTimeOffset() {
   } catch (_) {}
 }
 
+function clearMemoryTimers() {
+  if (memTimer) { clearTimeout(memTimer); memTimer = null; }
+  if (memRevealTimer) { clearTimeout(memRevealTimer); memRevealTimer = null; }
+  if (memCountdownInterval) { clearInterval(memCountdownInterval); memCountdownInterval = null; }
+}
+
 function stopLoops() {
   if (loopId) { cancelAnimationFrame(loopId); loopId = null; }
-  if (memTimer) { clearTimeout(memTimer); memTimer = null; }
+  clearMemoryTimers();
   if (flappyCountdownTimer) { clearInterval(flappyCountdownTimer); flappyCountdownTimer = null; }
   if (flappySabTimeout) { clearTimeout(flappySabTimeout); flappySabTimeout = null; }
   if (flappyLiveRef) { off(flappyLiveRef); flappyLiveRef = null; }
@@ -519,6 +534,58 @@ function updateReflexTrapUi(g) {
   }
 }
 
+// --- Helper #5 Mémoire 9 Cartes — Grille de révélation partagée TV + Mobile ---
+function buildMemoryRevealHtml(g, activeName, isMobile) {
+  const cards = Array.isArray(g.cards) ? g.cards : [];
+  const picks = Array.isArray(g.picks) ? g.picks.map(Number) : [];
+  const targets = Array.isArray(g.targets) ? g.targets.map(Number) : [];
+  const correctCount = Number(g.correctCount || 0);
+  const verdictClass = g.revealSuccess ? "is-win" : (correctCount === 1 ? "is-partial" : "is-fail");
+  const verdictIcon = g.revealSuccess ? "🎉 " : (correctCount === 1 ? "😅 " : "💥 ");
+  const verdictText = g.revealSummary || (g.revealSuccess ? "Mémoire d'éléphant !" : "Raté !");
+
+  const gridClass = isMobile ? "mem-reveal-grid mem-reveal-grid-mob" : "mem-reveal-grid";
+
+  const gridHtml = Array.from({ length: 9 }, (_, i) => {
+    const val = cards[i];
+    const isTarget = targets.includes(val);
+    const isPicked = picks.includes(i);
+    let cls = "mem-reveal-neutral";
+    let badge = "";
+    let title = "Carte neutre";
+
+    if (isTarget && isPicked) {
+      cls = "mem-reveal-hit";
+      badge = '<span class="mem-reveal-badge">✓</span>';
+      title = "Trouvée !";
+    } else if (isTarget && !isPicked) {
+      cls = "mem-reveal-miss";
+      badge = '<span class="mem-reveal-badge">🎯</span>';
+      title = "Cible manquée";
+    } else if (!isTarget && isPicked) {
+      cls = "mem-reveal-wrong";
+      badge = '<span class="mem-reveal-badge">✕</span>';
+      title = "Erreur";
+    }
+
+    return '<div class="mem-card mem-reveal-card ' + cls + '" title="' + title + '">' +
+      '<img src="assets/minigames/card-0' + val + '.png" alt="Carte ' + val + '" />' +
+      badge +
+    '</div>';
+  }).join("");
+
+  return (
+    '<div class="mem-reveal-verdict ' + verdictClass + '">' + verdictIcon + verdictText + '</div>' +
+    '<div style="color:var(--text-muted);font-size:0.9rem;margin-bottom:4px;">Voici la solution de <strong>' + activeName + '</strong> :</div>' +
+    '<div class="' + gridClass + '">' + gridHtml + '</div>' +
+    '<div class="mem-reveal-legend">' +
+      '<span>✅ Trouvée</span>' +
+      '<span>🎯 Cible manquée</span>' +
+      '<span>❌ Erreur</span>' +
+    '</div>'
+  );
+}
+
 // ==========================================
 // RENDU TV (HÔTE)
 // ==========================================
@@ -537,6 +604,8 @@ export function renderTv(container, state, { callFn, audio }) {
     reflexAutoGoSent = false;
     reflexLocalStartMs = 0;
     lastReflexTvGame = null;
+    memRevealFinishSent = false;
+    memRevealSoundPlayed = false;
   }
 
   // #3 FLAPPY CLIMB — Miroir en direct 60 fps depuis /live/{roundId}
@@ -655,39 +724,144 @@ export function renderTv(container, state, { callFn, audio }) {
       '</div>';
 
     applyReflexTvState(g, audio);
-    // Filet de sécurité côté TV : si le saboteur n'a pas cliqué à 15,3 s, la TV demande le vert auto
     scheduleReflexAutoGo(g, state.roomId, callFn, () => lastReflexTvGame, 300);
     return;
   }
 
   // #5 MÉMOIRE 9 CARTES
   if (cr.gameId === 5) {
-    const showCards = g.step === "MEMORIZE" && Array.isArray(g.cards);
-    if (showCards && !memTimer) {
-      memTimer = setTimeout(() => {
-        callFn("submitAction", { roomId: state.roomId, type: "HIDE_CARDS" }).catch(() => {});
-      }, 12000);
+    ensureServerTimeOffset();
+    const activeName = active && active.pseudo ? active.pseudo : "Joueur";
+    const isReveal = g.step === "REVEAL" || g.step === "FINISHING";
+
+    // Phase de révélation colorée (6 s ou clic sur Continuer)
+    if (isReveal) {
+      if (memTimer) { clearTimeout(memTimer); memTimer = null; }
+      if (document.getElementById("tv-mem-reveal")) return;
+
+      clearMemoryTimers();
+      if (!memRevealSoundPlayed && audio && audio.playSfx) {
+        memRevealSoundPlayed = true;
+        audio.playSfx(g.revealSuccess ? "win" : "fail");
+      }
+
+      const nowServer = Date.now() + serverTimeOffset;
+      const deadline = Number(g.revealDeadline) || (nowServer + MEM_REVEAL_MS);
+      const waitMs = Math.max(1500, Math.min(8000, deadline - nowServer));
+      const endPerf = performance.now() + waitMs;
+      const nextLabel = state.pub.testMode ? "🏠 Lobby" : "Continuer ➔";
+
+      container.innerHTML =
+        '<div class="arena-tv" style="background-image:url(\'assets/minigames/bg-arcade-tv.webp\');">' +
+          '<div id="tv-mem-reveal" class="arena-panel" style="padding:14px 20px;width:min(560px,94vw);">' +
+            '<div style="color:var(--accent-2);font-weight:700;font-size:0.9rem;">#5 · MÉMOIRE 9 CARTES — RÉVÉLATION</div>' +
+            buildMemoryRevealHtml(g, activeName, false) +
+            '<div class="mem-reveal-footer">' +
+              '<span id="tv-mem-reveal-timer" class="timer-pill" style="margin:0;font-size:1.1rem;padding:6px 14px;">' + Math.ceil(waitMs / 1000) + ' s</span>' +
+              '<button id="btn-mem-next" class="btn btn-cyan" type="button">' + nextLabel + '</button>' +
+            '</div>' +
+          '</div>' +
+        '</div>';
+
+      const finishReveal = () => {
+        if (memRevealFinishSent) return;
+        memRevealFinishSent = true;
+        clearMemoryTimers();
+        callFn("submitAction", { roomId: state.roomId, type: "FINISH_REVEAL" }).catch(() => {
+          memRevealFinishSent = false;
+        });
+      };
+
+      const nextBtn = document.getElementById("btn-mem-next");
+      if (nextBtn) {
+        nextBtn.addEventListener("click", () => {
+          nextBtn.disabled = true;
+          finishReveal();
+        });
+      }
+
+      if (g.step === "REVEAL") {
+        memRevealTimer = setTimeout(() => {
+          memRevealTimer = null;
+          if (!document.getElementById("tv-mem-reveal")) return;
+          finishReveal();
+        }, waitMs);
+
+        memCountdownInterval = setInterval(() => {
+          const el = document.getElementById("tv-mem-reveal-timer");
+          if (!el) {
+            clearInterval(memCountdownInterval);
+            memCountdownInterval = null;
+            return;
+          }
+          const remSec = Math.max(0, Math.ceil((endPerf - performance.now()) / 1000));
+          el.textContent = remSec + " s";
+        }, 200);
+      }
+      return;
     }
-    const targetsHtml = (!showCards && g.targets)
+
+    // Phase d'observation (12 s avec décompte visible)
+    const showCards = g.step === "MEMORIZE" && Array.isArray(g.cards);
+    if (showCards) {
+      if (document.getElementById("tv-mem-memorize")) return;
+      clearMemoryTimers();
+
+      const endPerf = performance.now() + MEM_MEMORIZE_MS;
+      const gridHtml = Array.from({ length: 9 }, (_, i) => {
+        return '<div class="mem-card"><img src="assets/minigames/card-0' + g.cards[i] + '.png" /></div>';
+      }).join("");
+
+      container.innerHTML =
+        '<div class="arena-tv" style="background-image:url(\'assets/minigames/bg-arcade-tv.webp\');">' +
+          '<div id="tv-mem-memorize" class="arena-panel">' +
+            '<div style="display:flex;justify-content:center;align-items:center;gap:12px;">' +
+              '<span style="color:var(--accent-2);font-weight:700;">#5 · MÉMOIRE 9 CARTES</span>' +
+              '<span id="tv-mem-timer" class="timer-pill" style="margin:0;font-size:1.15rem;padding:4px 12px;">12 s</span>' +
+            '</div>' +
+            '<h2 style="font-family:var(--font-title);margin:6px 0;">🧠 ' + activeName + ', mémorise la grille !</h2>' +
+            '<div class="grid-3x3">' + gridHtml + '</div>' +
+          '</div>' +
+        '</div>';
+
+      memTimer = setTimeout(() => {
+        memTimer = null;
+        if (!document.getElementById("tv-mem-memorize")) return;
+        callFn("submitAction", { roomId: state.roomId, type: "HIDE_CARDS" }).catch(() => {});
+      }, MEM_MEMORIZE_MS);
+
+      memCountdownInterval = setInterval(() => {
+        const el = document.getElementById("tv-mem-timer");
+        if (!el) {
+          clearInterval(memCountdownInterval);
+          memCountdownInterval = null;
+          return;
+        }
+        const remSec = Math.max(0, Math.ceil((endPerf - performance.now()) / 1000));
+        el.textContent = remSec + " s";
+      }, 200);
+      return;
+    }
+
+    // Phase de recherche (cartes retournées + cibles visibles)
+    clearMemoryTimers();
+    const targetsHtml = g.targets
       ? '<div style="display:flex;justify-content:center;gap:16px;margin:10px 0;">' +
           g.targets.map(n => '<img src="assets/minigames/card-0' + n + '.png" style="width:72px;border-radius:10px;border:3px solid var(--accent);" />').join("") +
         '</div>'
       : "";
 
-    const gridHtml = Array.from({ length: 9 }, (_, i) => {
-      const src = showCards ? "assets/minigames/card-0" + g.cards[i] + ".png" : "assets/minigames/card-back.png";
-      return '<div class="mem-card"><img src="' + src + '" /></div>';
+    const backGridHtml = Array.from({ length: 9 }, () => {
+      return '<div class="mem-card"><img src="assets/minigames/card-back.png" /></div>';
     }).join("");
 
     container.innerHTML =
       '<div class="arena-tv" style="background-image:url(\'assets/minigames/bg-arcade-tv.webp\');">' +
         '<div class="arena-panel">' +
           '<div style="color:var(--accent-2);font-weight:700;">#5 · MÉMOIRE 9 CARTES</div>' +
-          '<h2 style="font-family:var(--font-title);margin:6px 0;">' +
-            (showCards ? "🧠 " + (active ? active.pseudo : "") + ", mémorise la grille (12 s) !" : "🎯 Retrouve les 2 cartes cibles sur ton téléphone !") +
-          '</h2>' +
+          '<h2 style="font-family:var(--font-title);margin:6px 0;">🎯 Retrouve les 2 cartes cibles sur ton téléphone !</h2>' +
           targetsHtml +
-          '<div class="grid-3x3">' + gridHtml + '</div>' +
+          '<div class="grid-3x3">' + backGridHtml + '</div>' +
         '</div>' +
       '</div>';
     return;
@@ -783,6 +957,8 @@ export function renderMobile(container, state, { callFn, audio }) {
     stopLoops();
     activeRoundId = cr.roundId;
     memSelected = [];
+    memSubmitPending = false;
+    memRevealSoundPlayed = false;
     calcInput = "";
     lastGustSeen = 0;
     flappyLastSabAt = 0;
@@ -1205,14 +1381,34 @@ export function renderMobile(container, state, { callFn, audio }) {
 
   // --- #5 MÉMOIRE 9 CARTES ---
   if (cr.gameId === 5) {
+    const activeName = activePlayer && activePlayer.pseudo ? activePlayer.pseudo : "Joueur";
+    const isReveal = g.step === "REVEAL" || g.step === "FINISHING";
+
+    // Révélation visible sur TOUS les téléphones (actif + spectateurs)
+    if (isReveal) {
+      if (document.getElementById("mob-mem-reveal")) return;
+      if (isActive && !memRevealSoundPlayed && audio && audio.playSfx) {
+        memRevealSoundPlayed = true;
+        audio.playSfx(g.revealSuccess ? "win" : "fail");
+      }
+
+      container.innerHTML =
+        '<div id="mob-mem-reveal" class="mobile-shell card" style="text-align:center;padding:14px;">' +
+          buildMemoryRevealHtml(g, activeName, true) +
+          '<p style="color:var(--text-muted);font-size:0.85rem;margin-top:4px;">Retour aux scores dans quelques secondes…</p>' +
+        '</div>';
+      return;
+    }
+
     if (!isActive) {
-      container.innerHTML = '<div class="mobile-shell card" style="text-align:center;">🧠 Regarde ' + (activePlayer ? activePlayer.pseudo : "") + ' tester sa mémoire sur la TV !</div>';
+      container.innerHTML = '<div class="mobile-shell card" style="text-align:center;">🧠 Regarde ' + activeName + ' tester sa mémoire sur la TV !</div>';
       return;
     }
     if (g.step === "MEMORIZE") {
       container.innerHTML = '<div class="mobile-shell card" style="text-align:center;">👀 Regarde bien la grille sur la TV (12 s) !</div>';
       return;
     }
+
     const gridHtml = Array.from({ length: 9 }, (_, i) =>
       '<div class="mem-card ' + (memSelected.includes(i) ? "selected" : "") + '" data-idx="' + i + '">' +
         '<img src="assets/minigames/card-back.png" />' +
@@ -1222,19 +1418,33 @@ export function renderMobile(container, state, { callFn, audio }) {
       '<div class="mobile-shell card" style="text-align:center;">' +
         '<h2 style="font-family:var(--font-title);color:var(--accent);">Sélectionne les 2 cartes cibles</h2>' +
         '<div class="grid-3x3">' + gridHtml + '</div>' +
-        '<button id="btn-mem-val" class="btn btn-success" style="width:100%;" ' + (memSelected.length !== 2 ? "disabled" : "") + '>✅ Valider</button>' +
+        '<button id="btn-mem-val" class="btn btn-success" style="width:100%;" ' + ((memSelected.length !== 2 || memSubmitPending) ? "disabled" : "") + '>' +
+          (memSubmitPending ? "⏳ Vérification…" : "✅ Valider") +
+        '</button>' +
       '</div>';
+
     container.querySelectorAll(".mem-card").forEach(el => el.addEventListener("click", () => {
+      if (memSubmitPending) return;
       const idx = Number(el.dataset.idx);
       if (memSelected.includes(idx)) memSelected = memSelected.filter(x => x !== idx);
       else if (memSelected.length < 2) memSelected.push(idx);
       renderMobile(container, state, { callFn, audio });
     }));
+
     const valBtn = document.getElementById("btn-mem-val");
     if (valBtn) {
       valBtn.addEventListener("click", () => {
+        if (memSubmitPending || memSelected.length !== 2) return;
+        memSubmitPending = true;
+        valBtn.disabled = true;
+        valBtn.textContent = "⏳ Vérification…";
         audio.playSfx("click");
-        callFn("submitAction", { roomId: state.roomId, type: "SUBMIT_MEMORY", payload: { indices: memSelected } });
+        callFn("submitAction", { roomId: state.roomId, type: "SUBMIT_MEMORY", payload: { indices: memSelected } }).catch(() => {
+          memSubmitPending = false;
+          if (document.getElementById("btn-mem-val")) {
+            renderMobile(container, state, { callFn, audio });
+          }
+        });
       });
     }
     return;
