@@ -524,14 +524,33 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
     gameSecret.foundOrder = [];
     privateWrites[activeUid] = { secretWord: word };
   } else if (gameId === 12) {
-    const item = randItem(QUIZ_QUESTIONS);
-    gamePublic.question = item.q;
+    const totalQuestions = playerIds.length + 1;
+    let pool = shuffle(QUIZ_QUESTIONS);
+    while (pool.length < totalQuestions && QUIZ_QUESTIONS.length > 0) {
+      pool = pool.concat(shuffle(QUIZ_QUESTIONS));
+    }
+    const selected = pool.slice(0, totalQuestions);
+    const quizScores = {};
+    playerIds.forEach(u => { quizScores[u] = 0; });
+    const qStart = Date.now() + (canBet ? 5000 : 0);
+
+    gamePublic.step = "QUESTION";
+    gamePublic.questionIndex = 0;
+    gamePublic.totalQuestions = totalQuestions;
+    gamePublic.question = selected[0].q;
+    gamePublic.quizScores = quizScores;
     gamePublic.buzzerOpen = true;
+    gamePublic.lockState = "OPEN";
     gamePublic.lockedBy = null;
     gamePublic.buzzedUids = {};
     gamePublic.hasError = false;
-    gamePublic.deadline = Date.now() + 15000;
-    gameSecret.answers = item.a;
+    gamePublic.wrongInfo = null;
+    gamePublic.questionDeadline = qStart + 15000;
+    gamePublic.answerDeadline = null;
+    gamePublic.revealDeadline = null;
+    gamePublic.lastReveal = null;
+
+    gameSecret.questions = selected;
   } else if (gameId === 13) {
     const duelist = Object.keys(roles).find(u => roles[u] === "duelist");
     gamePublic.duelists = [activeUid, duelist];
@@ -992,45 +1011,146 @@ exports.submitAction = onCall(async (req) => {
       const guessers = getOrderedPlayerIds(pub).filter(u => u !== cr.activeUid);
       const allDone = guessers.length > 0 && guessers.every(g => allFound.includes(g) || Number(allAtt[g] || 0) >= 3);
       if (allDone) {
-const result = await finishMimeOrPictionary(roomId);
+        const result = await finishMimeOrPictionary(roomId);
         return { ...result, correct, attemptsLeft: Math.max(0, 3 - newAttempts) };
       }
       return { ok: true, correct, attemptsLeft: Math.max(0, 3 - newAttempts) };
     }
   }
 
-  // JEU #12 : QUIZ BUZZER
+  // JEU #12 : QUIZ BUZZER (nombre de questions = joueurs + 1)
   if (gid === 12) {
     if (type === "BUZZ") {
-      if (!cr.game.buzzerOpen || (cr.game.buzzedUids && cr.game.buzzedUids[uid])) return { ok: false };
+      if (cr.game.step !== "QUESTION") return { ok: false, reason: "NOT_QUESTION" };
+      if (!cr.game.buzzerOpen || (cr.game.buzzedUids && cr.game.buzzedUids[uid])) {
+        return { ok: false, reason: "LOCKED" };
+      }
+
+      const lockRef = ref.child("public/currentRound/game/lockState");
+      const tx = await lockRef.transaction((cur) => {
+        if (cur === null) return null; // Laisse Firebase relire la vraie valeur serveur
+        if (cur !== "OPEN") return;    // Déjà pris par un autre joueur
+        return uid;
+      }, undefined, false);
+
+      if (!tx.committed || tx.snapshot.val() !== uid) {
+        return { ok: false, reason: "LOCKED" };
+      }
+
       await ref.child("public/currentRound/game").update({
         buzzerOpen: false,
         lockedBy: uid,
         [`buzzedUids/${uid}`]: true,
         answerDeadline: Date.now() + 10000
       });
-      return { ok: true };
+      return { ok: true, locked: true };
     }
-    if (type === "ANSWER" && cr.game.lockedBy === uid) {
-      const correct = isLooseMatch(payload.text, sec.game.answers);
+
+    if (type === "ANSWER" && cr.game.step === "QUESTION" && cr.game.lockedBy === uid) {
+      const text = String((payload && payload.text) || "").trim();
+      if (!text) return { ok: false, reason: "EMPTY" };
+
+      const lockRef = ref.child("public/currentRound/game/lockState");
+      const tx = await lockRef.transaction((cur) => {
+        if (cur === null) return null;
+        if (cur !== uid) return;
+        return "CHECKING";
+      }, undefined, false);
+      if (!tx.committed || tx.snapshot.val() !== "CHECKING") {
+        return { ok: false, reason: "ALREADY_HANDLED" };
+      }
+
+      const idx = Number(cr.game.questionIndex || 0);
+      const questions = (sec.game && Array.isArray(sec.game.questions)) ? sec.game.questions : [];
+      const currentQ = questions[idx] || { a: [] };
+      const correct = isLooseMatch(text, currentQ.a);
+
       if (correct) {
         const pts = cr.game.hasError ? 1 : 2;
-        return await concludeRound(roomId, { [uid]: pts }, "WIN", `Bonne réponse de ${pub.players[uid].pseudo} !`);
+        const curScore = Number((cr.game.quizScores && cr.game.quizScores[uid]) || 0);
+        await ref.child(`public/currentRound/game/quizScores/${uid}`).set(curScore + pts);
+        const pseudo = (pub.players[uid] && pub.players[uid].pseudo) || "Joueur";
+        return await revealQuizQuestion(roomId, {
+          correct: true,
+          winnerUid: uid,
+          byTimeout: false,
+          pointsAdded: pts,
+          message: `${pseudo} marque +${pts} pt${pts > 1 ? "s" : ""} !`
+        });
       }
-      // Mauvaise réponse : réouverture après 1s si d'autres joueurs n'ont pas buzzé
-      const allIds = getOrderedPlayerIds(pub);
-      const buzzed = { ...(cr.game.buzzedUids || {}), [uid]: true };
-      const remaining = allIds.filter(u => !buzzed[u]);
-      if (remaining.length === 0) {
-        return await concludeRound(roomId, {}, "FAIL", `Personne n'a trouvé ! Réponse : ${sec.game.answers[0]}`);
+
+      return await handleQuizWrongAttempt(roomId, uid, text, false);
+    }
+
+    if (type === "TIMEOUT_QUESTION" && uid === pub.hostUid && cr.game.step === "QUESTION") {
+      const now = Date.now();
+      const lockedUid = cr.game.lockedBy;
+      const lockRef = ref.child("public/currentRound/game/lockState");
+
+      if (lockedUid) {
+        if (now < Number(cr.game.answerDeadline || 0) - 300) return { ok: false, reason: "NOT_EXPIRED" };
+        const tx = await lockRef.transaction((cur) => {
+          if (cur === null) return null;
+          if (cur !== lockedUid) return;
+          return "CHECKING";
+        }, undefined, false);
+        if (!tx.committed || tx.snapshot.val() !== "CHECKING") return { ok: true };
+        return await handleQuizWrongAttempt(roomId, lockedUid, "", true);
       }
-      await ref.child("public/currentRound/game").update({
-        buzzerOpen: true,
-        lockedBy: null,
-        hasError: true,
-        deadline: Date.now() + 15000
+
+      if (now < Number(cr.game.questionDeadline || 0) - 300) return { ok: false, reason: "NOT_EXPIRED" };
+      const tx = await lockRef.transaction((cur) => {
+        if (cur === null) return null;
+        if (cur !== "OPEN") return;
+        return "REVEALING";
+      }, undefined, false);
+      if (!tx.committed || tx.snapshot.val() !== "REVEALING") return { ok: true };
+      return await revealQuizQuestion(roomId, {
+        correct: false,
+        winnerUid: null,
+        byTimeout: true,
+        pointsAdded: 0,
+        message: "Temps écoulé ! Personne n'a buzzé."
       });
-      return { ok: true, correct: false };
+    }
+
+    if (type === "NEXT_QUESTION" && (uid === pub.hostUid || uid === cr.activeUid)) {
+      const stepRef = ref.child("public/currentRound/game/step");
+      const tx = await stepRef.transaction((cur) => {
+        if (cur === null) return null;
+        if (cur !== "REVEAL") return;
+        return "ADVANCING";
+      }, undefined, false);
+      if (!tx.committed || tx.snapshot.val() !== "ADVANCING") {
+        return { ok: true, alreadyAdvancing: true };
+      }
+
+      const idx = Number(cr.game.questionIndex || 0);
+      const total = Number(cr.game.totalQuestions || 1);
+      const questions = (sec.game && Array.isArray(sec.game.questions)) ? sec.game.questions : [];
+
+      if (idx + 1 >= total) {
+        return await finishQuiz(roomId);
+      }
+
+      const nextIdx = idx + 1;
+      const nextQ = questions[nextIdx];
+      await ref.child("public/currentRound/game").update({
+        step: "QUESTION",
+        questionIndex: nextIdx,
+        question: nextQ ? nextQ.q : "",
+        buzzerOpen: true,
+        lockState: "OPEN",
+        lockedBy: null,
+        buzzedUids: {},
+        hasError: false,
+        wrongInfo: null,
+        questionDeadline: Date.now() + 15000,
+        answerDeadline: null,
+        revealDeadline: null,
+        lastReveal: null
+      });
+      return { ok: true, step: "QUESTION", questionIndex: nextIdx };
     }
   }
 
@@ -1134,6 +1254,9 @@ exports.advancePhase = onCall(async (req) => {
     if (pub.currentRound && pub.currentRound.gameId === 8) {
       updates["public/currentRound/game/deadline"] = Date.now() + 15000;
     }
+    if (pub.currentRound && pub.currentRound.gameId === 12) {
+      updates["public/currentRound/game/questionDeadline"] = Date.now() + 15000;
+    }
     await getRoomRef(roomId).update(updates);
     return { ok: true, phase: "PLAYING" };
   }
@@ -1144,6 +1267,7 @@ exports.advancePhase = onCall(async (req) => {
     if (gid === 1) return await finishVerite(roomId);
     if (gid === 2) return await finishPotes(roomId);
     if (gid === 10 || gid === 11) return await finishMimeOrPictionary(roomId);
+    if (gid === 12) return await finishQuiz(roomId);
     if (gid === 4) return await finishReflex(roomId, false, "Temps écoulé !");
     if (gid === 5) {
       if (pub.currentRound.game && pub.currentRound.game.step === "REVEAL") {
@@ -1194,6 +1318,135 @@ exports.advancePhase = onCall(async (req) => {
 });
 
 // --- RÉSOLUTIONS DE SCORES, BOUCLIER, DOUBLE MISE, PARIS ---
+
+async function handleQuizWrongAttempt(roomId, uid, text, byTimeout) {
+  const ref = getRoomRef(roomId);
+  const room = await loadRoom(roomId);
+  const pub = room.public;
+  const cr = pub.currentRound;
+  if (!cr || cr.gameId !== 12 || pub.phase !== "PLAYING") return { ok: true };
+
+  const g = cr.game || {};
+  const allIds = getOrderedPlayerIds(pub);
+  const buzzed = { ...(g.buzzedUids || {}), [uid]: true };
+  const remaining = allIds.filter(u => !buzzed[u]);
+  const pseudo = (pub.players[uid] && pub.players[uid].pseudo) || "Joueur";
+
+  if (remaining.length === 0) {
+    return await revealQuizQuestion(roomId, {
+      correct: false,
+      winnerUid: null,
+      byTimeout: Boolean(byTimeout),
+      pointsAdded: 0,
+      message: byTimeout
+        ? `${pseudo} a dépassé le temps. Personne n'a trouvé !`
+        : `Mauvaise réponse de ${pseudo}. Personne n'a trouvé !`
+    });
+  }
+
+  const now = Date.now();
+  await ref.child("public/currentRound/game").update({
+    buzzerOpen: true,
+    lockState: "OPEN",
+    lockedBy: null,
+    hasError: true,
+    answerDeadline: null,
+    questionDeadline: now + 15000,
+    wrongInfo: { pseudo, text: byTimeout ? "" : text, byTimeout: Boolean(byTimeout), at: now }
+  });
+  return { ok: true, correct: false, reopened: true };
+}
+
+async function revealQuizQuestion(roomId, info) {
+  const ref = getRoomRef(roomId);
+  const room = await loadRoom(roomId);
+  const pub = room.public;
+  const cr = pub.currentRound;
+  if (!cr || cr.gameId !== 12 || pub.phase !== "PLAYING") return { ok: true };
+
+  const g = cr.game || {};
+  const gSec = (room.secrets && room.secrets.round && room.secrets.round.game) || {};
+  const idx = Number(g.questionIndex || 0);
+  const total = Number(g.totalQuestions || 1);
+  const questions = Array.isArray(gSec.questions) ? gSec.questions : [];
+  const currentQ = questions[idx] || { q: g.question || "", a: [""] };
+  const expectedAnswer = Array.isArray(currentQ.a) ? currentQ.a[0] : String(currentQ.a || "");
+  const winnerPseudo = info.winnerUid && pub.players[info.winnerUid] ? pub.players[info.winnerUid].pseudo : null;
+  const now = Date.now();
+
+  await ref.child("public/currentRound/game").update({
+    step: "REVEAL",
+    buzzerOpen: false,
+    lockState: "REVEALED",
+    lockedBy: null,
+    questionDeadline: null,
+    answerDeadline: null,
+    revealDeadline: now + 4000,
+    lastReveal: {
+      correct: Boolean(info.correct),
+      winnerUid: info.winnerUid || null,
+      winnerPseudo,
+      expectedAnswer,
+      pointsAdded: Number(info.pointsAdded || 0),
+      byTimeout: Boolean(info.byTimeout),
+      message: info.message || "",
+      isLastQuestion: idx + 1 >= total
+    }
+  });
+
+  return { ok: true, step: "REVEAL", correct: Boolean(info.correct), winnerUid: info.winnerUid || null };
+}
+
+async function finishQuiz(roomId) {
+  const room = await loadRoom(roomId);
+  const pub = room.public;
+  const cr = pub.currentRound;
+  if (!cr || cr.gameId !== 12 || pub.phase !== "PLAYING") {
+    return { ok: true, alreadyFinished: true };
+  }
+
+  const playerIds = getOrderedPlayerIds(pub);
+  const qScores = (cr.game && cr.game.quizScores) || {};
+  const vals = playerIds.map(u => Number(qScores[u] || 0));
+  const uniqueCount = new Set(vals).size;
+  const minScore = Math.min(...vals);
+  const is2P = playerIds.length === 2;
+  const roleScores = {};
+
+  if (uniqueCount > 1) {
+    for (const u of playerIds) {
+      const s = Number(qScores[u] || 0);
+      const rank = 1 + vals.filter(v => v > s).length;
+      const isActive = u === cr.activeUid;
+
+      if (is2P) {
+        if (rank === 1) roleScores[u] = isActive ? 3 : 2;
+        else roleScores[u] = isActive ? -1 : 0; // 2 joueurs : 2e (= dernier) = 0 (non-actif) / -1 (actif)
+      } else if (rank === 1 && s > 0) {
+        roleScores[u] = isActive ? 3 : 2;
+      } else if (rank === 2 && s > 0) {
+        roleScores[u] = isActive ? 2 : 1;
+      } else if (s === minScore) {
+        roleScores[u] = isActive ? -1 : 0;
+      } else {
+        roleScores[u] = 0;
+      }
+    }
+  }
+
+  const ranking = playerIds
+    .slice()
+    .sort((a, b) => Number(qScores[b] || 0) - Number(qScores[a] || 0))
+    .map(u => `${pub.players[u].pseudo} (${Number(qScores[u] || 0)} pt${Number(qScores[u] || 0) > 1 ? "s" : ""})`)
+    .join(" · ");
+
+  const outcome = uniqueCount <= 1 ? "DRAW" : "DONE";
+  const summary = uniqueCount <= 1
+    ? `Égalité générale ! ${ranking}`
+    : `Classement : ${ranking}`;
+
+  return await concludeRound(roomId, roleScores, outcome, summary);
+}
 
 async function finishVerite(roomId) {
   const room = await loadRoom(roomId);
