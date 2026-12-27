@@ -22,6 +22,7 @@ const FLAPPY_DEBUG_HITBOX = false;  // Passer à true pour afficher les hitboxes
 
 // --- Constantes Réflexe Éclair ---
 const REFLEX_FLASH_MS = 450;        // Durée d'affichage du faux flash orange
+const REFLEX_AUTO_GO_MS = 15000;    // Déclenchement auto du vert après 15 s
 
 let loopId = null;
 let memTimer = null;
@@ -30,6 +31,10 @@ let calcInput = "";
 let activeRoundId = null;
 let tvRoundId = null;
 let lastGustSeen = 0;
+
+// Horloge serveur Firebase (partagée)
+let serverTimeOffset = 0;
+let offsetListenerStarted = false;
 
 // État dédié Flappy Climb
 let flappyLiveRef = null;
@@ -50,8 +55,23 @@ let reflexGoPlayed = false;
 let reflexBuzzed = false;
 let reflexTrapCooldownUntil = 0;
 let reflexTrapCooldownTimer = null;
+let reflexCountdownInterval = null;
+let reflexAutoGoTimer = null;
+let reflexAutoGoSent = false;
+let reflexTriggerSent = false;
+let reflexLocalStartMs = 0;
 let lastReflexTvGame = null;
 let lastReflexMobGame = null;
+
+function ensureServerTimeOffset() {
+  if (offsetListenerStarted) return;
+  offsetListenerStarted = true;
+  try {
+    onValue(ref(db, ".info/serverTimeOffset"), (snap) => {
+      if (snap.exists()) serverTimeOffset = Number(snap.val()) || 0;
+    });
+  } catch (_) {}
+}
 
 function stopLoops() {
   if (loopId) { cancelAnimationFrame(loopId); loopId = null; }
@@ -61,6 +81,8 @@ function stopLoops() {
   if (flappyLiveRef) { off(flappyLiveRef); flappyLiveRef = null; }
   if (reflexFlashTimer) { clearTimeout(reflexFlashTimer); reflexFlashTimer = null; }
   if (reflexTrapCooldownTimer) { clearTimeout(reflexTrapCooldownTimer); reflexTrapCooldownTimer = null; }
+  if (reflexCountdownInterval) { clearInterval(reflexCountdownInterval); reflexCountdownInterval = null; }
+  if (reflexAutoGoTimer) { clearTimeout(reflexAutoGoTimer); reflexAutoGoTimer = null; }
   flappyTvSnap = null;
   flappyCurrent = null;
   reflexFakeUntil = 0;
@@ -324,14 +346,46 @@ function triggerFlappySabotage(boxId, bannerId, sab) {
   }, 1000);
 }
 
-// --- Helpers #4 Réflexe Éclair (synchro TV + Mobile + retour auto après 450 ms) ---
+// --- Helpers #4 Réflexe Éclair (déclenchement saboteur + auto 15 s) ---
+function getReflexStartMs(g) {
+  if (g && Number(g.startedAt) > 0) return Number(g.startedAt);
+  if (!reflexLocalStartMs) reflexLocalStartMs = Date.now() + serverTimeOffset;
+  return reflexLocalStartMs;
+}
+
+function scheduleReflexAutoGo(g, roomId, callFn, getLatest, delayExtraMs) {
+  if (g && g.signal === "GO") {
+    if (reflexAutoGoTimer) { clearTimeout(reflexAutoGoTimer); reflexAutoGoTimer = null; }
+    return;
+  }
+  if (reflexAutoGoSent || reflexAutoGoTimer) return;
+  ensureServerTimeOffset();
+  const startMs = getReflexStartMs(g);
+  const elapsed = (Date.now() + serverTimeOffset) - startMs;
+  const waitMs = Math.max(0, (REFLEX_AUTO_GO_MS - elapsed) + (delayExtraMs || 0));
+
+  reflexAutoGoTimer = setTimeout(() => {
+    reflexAutoGoTimer = null;
+    if (reflexAutoGoSent) return;
+    const latest = getLatest ? (getLatest() || {}) : {};
+    if (latest.signal === "GO") return;
+    reflexAutoGoSent = true;
+    callFn("submitAction", { roomId, type: "TRIGGER_GO", payload: { auto: true } }).catch(() => {
+      reflexAutoGoSent = false;
+    });
+  }, waitMs);
+}
+
 function registerReflexSignal(g, audio, onExpire) {
+  ensureServerTimeOffset();
+  const nowServer = Date.now() + serverTimeOffset;
   const isGo = g.signal === "GO";
   let triggeredNewFake = false;
   let triggeredGo = false;
 
   if (isGo) {
     if (reflexFlashTimer) { clearTimeout(reflexFlashTimer); reflexFlashTimer = null; }
+    if (reflexAutoGoTimer) { clearTimeout(reflexAutoGoTimer); reflexAutoGoTimer = null; }
     reflexFakeUntil = 0;
     if (!reflexGoPlayed) {
       reflexGoPlayed = true;
@@ -339,14 +393,14 @@ function registerReflexSignal(g, audio, onExpire) {
     }
   } else if (g.lastFakeAt && g.lastFakeAt > reflexLastFakeAt) {
     reflexLastFakeAt = g.lastFakeAt;
-    if (Math.abs(Date.now() - g.lastFakeAt) < 10000) {
+    if (Math.abs(nowServer - g.lastFakeAt) < 10000) {
       reflexFakeUntil = performance.now() + REFLEX_FLASH_MS;
       triggeredNewFake = true;
       if (reflexFlashTimer) clearTimeout(reflexFlashTimer);
       reflexFlashTimer = setTimeout(() => {
         reflexFlashTimer = null;
         reflexFakeUntil = 0;
-        onExpire();
+        if (onExpire) onExpire();
       }, REFLEX_FLASH_MS + 10);
     }
   }
@@ -381,7 +435,7 @@ function applyReflexTvState(g, audio) {
     panel.classList.add("reflex-panel-idle");
     img.src = "assets/minigames/reflex-idle.png";
     status.style.color = "var(--text-muted)";
-    status.textContent = "Attention aux faux flashs orange du Piégeur…";
+    status.textContent = "Le Piégeur peut déclencher le VERT à tout moment…";
   }
 }
 
@@ -447,6 +501,24 @@ function applyReflexSpecState(g, audio) {
   }
 }
 
+function updateReflexTrapUi(g) {
+  const fakeBtn = document.getElementById("btn-reflex-trap");
+  const goBtn = document.getElementById("btn-reflex-go");
+  const st = document.getElementById("mob-reflex-trap-status");
+  const timerEl = document.getElementById("mob-reflex-trap-timer");
+  if (!fakeBtn || !goBtn) return;
+
+  if (g.signal === "GO") {
+    if (reflexAutoGoTimer) { clearTimeout(reflexAutoGoTimer); reflexAutoGoTimer = null; }
+    if (reflexCountdownInterval) { clearInterval(reflexCountdownInterval); reflexCountdownInterval = null; }
+    fakeBtn.disabled = true;
+    goBtn.disabled = true;
+    goBtn.textContent = "🟢 VERT DÉCLENCHÉ !";
+    if (timerEl) timerEl.textContent = "🟢 Signal envoyé !";
+    if (st) st.textContent = "Le vrai signal est lancé — suspense !";
+  }
+}
+
 // ==========================================
 // RENDU TV (HÔTE)
 // ==========================================
@@ -462,6 +534,8 @@ export function renderTv(container, state, { callFn, audio }) {
     reflexLastFakeAt = 0;
     reflexFakeUntil = 0;
     reflexGoPlayed = false;
+    reflexAutoGoSent = false;
+    reflexLocalStartMs = 0;
     lastReflexTvGame = null;
   }
 
@@ -566,6 +640,7 @@ export function renderTv(container, state, { callFn, audio }) {
     lastReflexTvGame = g;
     if (document.getElementById("tv-reflex-panel")) {
       applyReflexTvState(g, audio);
+      scheduleReflexAutoGo(g, state.roomId, callFn, () => lastReflexTvGame, 300);
       return;
     }
 
@@ -575,11 +650,13 @@ export function renderTv(container, state, { callFn, audio }) {
           '<div style="color:var(--accent-2);font-weight:700;">#4 · RÉFLEXE ÉCLAIR</div>' +
           '<h2 style="font-family:var(--font-title);margin:8px 0;">' + (active ? active.pseudo : "") + ' : appuie UNIQUEMENT AU VERT !</h2>' +
           '<img id="tv-reflex-img" src="assets/minigames/reflex-idle.png" style="width:220px;margin:14px auto;display:block;" />' +
-          '<p id="tv-reflex-status" style="color:var(--text-muted);font-weight:700;">Attention aux faux flashs orange du Piégeur…</p>' +
+          '<p id="tv-reflex-status" style="color:var(--text-muted);font-weight:700;">Le Piégeur peut déclencher le VERT à tout moment…</p>' +
         '</div>' +
       '</div>';
 
     applyReflexTvState(g, audio);
+    // Filet de sécurité côté TV : si le saboteur n'a pas cliqué à 15,3 s, la TV demande le vert auto
+    scheduleReflexAutoGo(g, state.roomId, callFn, () => lastReflexTvGame, 300);
     return;
   }
 
@@ -715,6 +792,9 @@ export function renderMobile(container, state, { callFn, audio }) {
     reflexGoPlayed = false;
     reflexBuzzed = false;
     reflexTrapCooldownUntil = 0;
+    reflexAutoGoSent = false;
+    reflexTriggerSent = false;
+    reflexLocalStartMs = 0;
     lastReflexMobGame = null;
   }
 
@@ -1015,27 +1095,28 @@ export function renderMobile(container, state, { callFn, audio }) {
       applyReflexMobState(g, audio);
     } else if (role === "trapper") {
       if (document.getElementById("btn-reflex-trap")) {
-        const b = document.getElementById("btn-reflex-trap");
-        const st = document.getElementById("mob-reflex-trap-status");
-        if (g.signal === "GO") {
-          b.disabled = true;
-          b.textContent = "🟢 Signal VERT !";
-          if (st) st.textContent = "Le vrai signal est lancé — suspense !";
-        }
+        updateReflexTrapUi(g);
+        scheduleReflexAutoGo(g, state.roomId, callFn, () => lastReflexMobGame, 0);
         return;
       }
 
       container.innerHTML =
-        '<div class="mobile-shell card" style="text-align:center;gap:14px;">' +
+        '<div class="mobile-shell card" style="text-align:center;gap:12px;">' +
           '<h2 style="font-family:var(--font-title);color:var(--accent);">😈 Tu es le Piégeur !</h2>' +
-          '<p id="mob-reflex-trap-status" style="color:var(--text-muted);margin:4px 0;">Envoie des faux flashs orange (cooldown 1 s) !</p>' +
-          '<button id="btn-reflex-trap" class="btn btn-danger big-buzzer" style="background:linear-gradient(135deg,#ff9f1c,#ea580c);color:#fff;" type="button">🟠 FAUX FLASH</button>' +
+          '<div id="mob-reflex-trap-timer" class="reflex-trap-timer">⏱️ Auto-vert dans 15 s</div>' +
+          '<p id="mob-reflex-trap-status" style="color:var(--text-muted);font-size:0.9rem;margin:0;">Bluffe avec l\'orange, puis déclenche le VERT quand tu veux !</p>' +
+          '<div class="reflex-trap-actions">' +
+            '<button id="btn-reflex-trap" class="big-buzzer reflex-btn reflex-trap-fake" type="button">🟠 FAUX FLASH</button>' +
+            '<button id="btn-reflex-go" class="big-buzzer reflex-btn reflex-trap-go" type="button">🟢 DÉCLENCHER LE VERT !</button>' +
+          '</div>' +
         '</div>';
 
       const trapBtn = document.getElementById("btn-reflex-trap");
+      const goBtn = document.getElementById("btn-reflex-go");
+
       trapBtn.addEventListener("pointerdown", (e) => {
         e.preventDefault();
-        if (Date.now() < reflexTrapCooldownUntil) return;
+        if (Date.now() < reflexTrapCooldownUntil || reflexTriggerSent) return;
         if (lastReflexMobGame && lastReflexMobGame.signal === "GO") return;
         reflexTrapCooldownUntil = Date.now() + 1000;
         trapBtn.disabled = true;
@@ -1051,22 +1132,60 @@ export function renderMobile(container, state, { callFn, audio }) {
           const b = document.getElementById("btn-reflex-trap");
           const st = document.getElementById("mob-reflex-trap-status");
           if (!b) return;
-          if (lastReflexMobGame && lastReflexMobGame.signal === "GO") {
+          if (reflexTriggerSent || (lastReflexMobGame && lastReflexMobGame.signal === "GO")) {
             b.disabled = true;
-            b.textContent = "🟢 Signal VERT !";
-            if (st) st.textContent = "Le vrai signal est lancé — suspense !";
           } else {
             b.disabled = false;
             b.textContent = "🟠 FAUX FLASH";
-            if (st) st.textContent = "Envoie des faux flashs orange (cooldown 1 s) !";
+            if (st) st.textContent = "Bluffe avec l'orange, puis déclenche le VERT quand tu veux !";
           }
         }, 1000);
       });
 
-      if (g.signal === "GO") {
+      goBtn.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        if (reflexTriggerSent || (lastReflexMobGame && lastReflexMobGame.signal === "GO")) return;
+        reflexTriggerSent = true;
+        reflexAutoGoSent = true;
+        if (reflexAutoGoTimer) { clearTimeout(reflexAutoGoTimer); reflexAutoGoTimer = null; }
         trapBtn.disabled = true;
-        trapBtn.textContent = "🟢 Signal VERT !";
-      }
+        goBtn.disabled = true;
+        goBtn.textContent = "🟢 VERT ENVOYÉ !";
+        const stEl = document.getElementById("mob-reflex-trap-status");
+        if (stEl) stEl.textContent = "Signal VERT déclenché !";
+        if (audio && audio.playSfx) audio.playSfx("buzz");
+        callFn("submitAction", { roomId: state.roomId, type: "TRIGGER_GO" }).catch(() => {
+          if (lastReflexMobGame && lastReflexMobGame.signal === "GO") return;
+          reflexTriggerSent = false;
+          reflexAutoGoSent = false;
+          goBtn.disabled = false;
+          goBtn.textContent = "🟢 DÉCLENCHER LE VERT !";
+          if (Date.now() >= reflexTrapCooldownUntil) trapBtn.disabled = false;
+        });
+      });
+
+      ensureServerTimeOffset();
+      if (reflexCountdownInterval) clearInterval(reflexCountdownInterval);
+      reflexCountdownInterval = setInterval(() => {
+        const el = document.getElementById("mob-reflex-trap-timer");
+        if (!el) {
+          clearInterval(reflexCountdownInterval);
+          reflexCountdownInterval = null;
+          return;
+        }
+        if (lastReflexMobGame && lastReflexMobGame.signal === "GO") {
+          el.textContent = "🟢 Signal envoyé !";
+          clearInterval(reflexCountdownInterval);
+          reflexCountdownInterval = null;
+          return;
+        }
+        const startMs = getReflexStartMs(lastReflexMobGame);
+        const remMs = Math.max(0, REFLEX_AUTO_GO_MS - ((Date.now() + serverTimeOffset) - startMs));
+        el.textContent = "⏱️ Auto-vert dans " + Math.ceil(remMs / 1000) + " s";
+      }, 200);
+
+      updateReflexTrapUi(g);
+      scheduleReflexAutoGo(g, state.roomId, callFn, () => lastReflexMobGame, 0);
     } else {
       if (document.getElementById("mob-reflex-spec-card")) {
         applyReflexSpecState(g, audio);
