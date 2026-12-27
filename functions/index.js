@@ -387,8 +387,8 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
     const trapper = randItem(others);
     roles[trapper] = "trapper";
     others.filter(id => id !== trapper).forEach(id => { roles[id] = "bettor"; });
-  } else if (gameId === 7) {
-    // Piège des Couleurs : 1 seul Saboteur aléatoire parmi les autres
+  } else if (gameId === 7 || gameId === 8) {
+    // Piège des Couleurs & Calcul Express : 1 seul Saboteur aléatoire, les autres parient
     const saboteur = randItem(others);
     roles[saboteur] = "saboteur";
     others.filter(id => id !== saboteur).forEach(id => { roles[id] = "bettor"; });
@@ -404,7 +404,7 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
     const participants = shuffled.slice(0, maxExtra);
     participants.forEach(id => { roles[id] = "participant"; });
     shuffled.slice(maxExtra).forEach(id => { roles[id] = "bettor"; });
-  } else if ([3, 6, 8, 9].includes(gameId)) {
+  } else if ([3, 6, 9].includes(gameId)) {
     others.forEach(id => { roles[id] = is2P ? "saboteur" : "bettor"; });
   } else if (gameId === 5) {
     others.forEach(id => { roles[id] = "bettor"; });
@@ -461,6 +461,8 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
     gamePublic.ops = generateMathOps();
     gamePublic.index = 0;
     gamePublic.shuffleSeed = 1;
+    gamePublic.lastShuffleAt = 0;
+    gamePublic.shuffleCooldownUntil = 0;
     gamePublic.deadline = Date.now() + (canBet ? 5000 : 0) + 15000;
   } else if (gameId === 9) {
     gamePublic.durationSec = 12;
@@ -818,14 +820,45 @@ exports.submitAction = onCall(async (req) => {
 
   // JEU #8 : CALCUL EXPRESS
   if (gid === 8) {
-    if (type === "SHUFFLE" && uid !== cr.activeUid) {
-      await ref.child("public/currentRound/game/shuffleSeed").set(Date.now());
-      return { ok: true };
+    const CALC_SHUFFLE_COOLDOWN_MS = 4000; // Cooldown entre deux mélanges (4 s)
+
+    if (type === "SHUFFLE") {
+      if (cr.roles[uid] !== "saboteur") return { ok: false, reason: "NOT_SABOTEUR" };
+      const now = Date.now();
+      if (now < Number(cr.game.shuffleCooldownUntil || 0)) {
+        return { ok: false, reason: "COOLDOWN" };
+      }
+
+      const newCooldownUntil = now + CALC_SHUFFLE_COOLDOWN_MS;
+      const cdRef = ref.child("public/currentRound/game/shuffleCooldownUntil");
+      const tx = await cdRef.transaction((cur) => {
+        if (cur === null) return newCooldownUntil;
+        if (now < Number(cur)) return;
+        return newCooldownUntil;
+      }, undefined, false);
+
+      if (!tx.committed || tx.snapshot.val() !== newCooldownUntil) {
+        return { ok: false, reason: "COOLDOWN" };
+      }
+
+      const byName = (pub.players[uid] && pub.players[uid].pseudo) || "Saboteur";
+      await ref.child("public/currentRound/game").update({
+        shuffleSeed: now,
+        lastShuffleAt: now,
+        shuffleCooldownUntil: newCooldownUntil,
+        shuffleBy: byName
+      });
+      return { ok: true, shuffleSeed: now, shuffleCooldownUntil: newCooldownUntil };
     }
     if (type === "ANSWER" && uid === cr.activeUid) {
+      if (!payload || payload.value === null || payload.value === undefined || payload.value === "") {
+        return { ok: false };
+      }
+      const val = Number(payload.value);
+      if (Number.isNaN(val)) return { ok: false };
       const idx = cr.game.index || 0;
       const expected = cr.game.ops[idx].ans;
-      if (Number(payload.value) !== expected) {
+      if (val !== expected) {
         return await finishSolo(roomId, false, `Faux ! La réponse était ${expected}.`);
       }
       if (idx + 1 >= cr.game.ops.length) {
@@ -1021,6 +1054,9 @@ exports.advancePhase = onCall(async (req) => {
       "public/currentRound/game/startedAt": Date.now(),
       "public/updatedAt": Date.now()
     };
+    if (pub.currentRound && pub.currentRound.gameId === 8) {
+      updates["public/currentRound/game/deadline"] = Date.now() + 15000;
+    }
     await getRoomRef(roomId).update(updates);
     return { ok: true, phase: "PLAYING" };
   }
