@@ -39,6 +39,15 @@ function randInt(min, max) {
   return Math.floor(Math.random() * (max - min + 1)) + min;
 }
 
+function shuffle(arr) {
+  const a = [...arr];
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
 function normalizeLoose(str) {
   return String(str || "")
     .toLowerCase()
@@ -386,7 +395,7 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
   } else if (gameId === 15) {
     // La Bombe : 2 à 4 participants
     const maxExtra = Math.min(3, others.length);
-    const shuffled = [...others].sort(() => Math.random() - 0.5);
+    const shuffled = shuffle(others);
     const participants = shuffled.slice(0, maxExtra);
     participants.forEach(id => { roles[id] = "participant"; });
     shuffled.slice(maxExtra).forEach(id => { roles[id] = "bettor"; });
@@ -426,8 +435,8 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
     gamePublic.lastFakeAt = 0;
     // Le vert est déclenché par le saboteur (trapper), sinon auto au bout de 15 s
   } else if (gameId === 5) {
-    const deck = [1, 2, 3, 4, 5, 6, 7, 8, 9].sort(() => Math.random() - 0.5);
-    const targets = [deck[0], deck[1]];
+    const deck = shuffle([1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    const targets = shuffle(deck).slice(0, 2);
     gamePublic.step = "MEMORIZE";
     gamePublic.cards = deck; // masqué côté client après 12s, et effacé du public au passage GUESS
     gamePublic.targets = targets;
