@@ -560,3 +560,80 @@ canvas.game-canvas {
   transform: translateY(4px);
   box-shadow: 0 2px 0 #023e8a;
 }
+/* --- #4 RÉFLEXE ÉCLAIR (TV + MOBILE) --- */
+.reflex-panel-idle {
+  border: 3px solid rgba(255, 255, 255, 0.15);
+}
+
+.reflex-panel-fake {
+  border: 4px solid #ff7b00 !important;
+  box-shadow: 0 0 32px rgba(255, 123, 0, 0.75) !important;
+}
+
+.reflex-panel-go {
+  border: 4px solid #22c55e !important;
+  box-shadow: 0 0 36px rgba(34, 197, 94, 0.85) !important;
+}
+
+.reflex-card-idle {
+  border: 3px solid rgba(239, 68, 68, 0.45);
+}
+
+.reflex-card-fake {
+  background: rgba(255, 123, 0, 0.22) !important;
+  border: 3px solid #ff7b00 !important;
+  box-shadow: 0 0 30px rgba(255, 123, 0, 0.75) !important;
+  animation: reflexShake 0.16s linear 2;
+}
+
+.reflex-card-go {
+  background: rgba(34, 197, 94, 0.22) !important;
+  border: 3px solid #22c55e !important;
+  box-shadow: 0 0 36px rgba(34, 197, 94, 0.85) !important;
+}
+
+@keyframes reflexShake {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-4px); }
+  75% { transform: translateX(4px); }
+}
+
+.big-buzzer.reflex-btn {
+  width: 100%;
+  min-height: 170px;
+  font-family: var(--font-title);
+  font-size: 1.8rem;
+  border-radius: 22px;
+  color: #fff;
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: none; /* Changement instantané pour le réflexe */
+}
+
+.big-buzzer.reflex-btn-idle {
+  background: linear-gradient(135deg, #3b1d2a, #24131c);
+  border: 4px solid #b91c1c;
+  box-shadow: 0 8px 0 #180b12, 0 12px 24px rgba(0, 0, 0, 0.45);
+  color: #fca5a5;
+}
+
+.big-buzzer.reflex-btn-fake {
+  background: linear-gradient(135deg, #ff9f1c, #ea580c);
+  border: 4px solid #fed7aa;
+  box-shadow: 0 8px 0 #9a3412, 0 0 28px rgba(255, 123, 0, 0.9);
+  color: #fff;
+}
+
+.big-buzzer.reflex-btn-go {
+  background: linear-gradient(135deg, #22c55e, #15803d);
+  border: 4px solid #bbf7d0;
+  box-shadow: 0 8px 0 #14532d, 0 0 32px rgba(34, 197, 94, 0.95);
+  color: #fff;
+}
+
+.big-buzzer.reflex-btn:active {
+  transform: translateY(4px);
+}
+
