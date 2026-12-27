@@ -2430,3 +2430,100 @@ canvas.game-canvas {
     justify-content: center;
   }
 }
+/* --- CORRECTIF ALIGNEMENT EXACT ÉCHELLES & PIONS (PRIORITÉ MAX) --- */
+.board-stage .ladders-row {
+  align-items: flex-end !important;
+  justify-content: center !important;
+}
+
+.board-stage .ladders-row[data-count="7"],
+.board-stage .ladders-row[data-count="8"],
+.board-stage .ladders-row[data-count="9"],
+.board-stage .ladders-row[data-count="10"] {
+  gap: clamp(6px, 1.2vw, 18px) !important;
+}
+
+.board-stage .ladder-col {
+  width: auto !important;
+  max-width: none !important;
+  min-width: 0 !important;
+  height: 100% !important;
+  flex: 0 0 auto !important;
+  display: flex !important;
+  flex-direction: column !important;
+  align-items: center !important;
+  justify-content: flex-end !important;
+  gap: 6px !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+.board-stage .ladder-track {
+  position: relative !important;
+  display: block !important;
+  flex: 0 0 auto !important;
+  min-height: 0 !important;
+  min-width: 0 !important;
+  max-width: none !important;
+  max-height: none !important;
+  overflow: visible !important;
+  margin: 0 !important;
+  padding: 0 !important;
+}
+
+.board-stage .ladder-img {
+  position: absolute !important;
+  inset: 0 !important;
+  display: block !important;
+  width: 100% !important;
+  height: 100% !important;
+  max-width: none !important;
+  max-height: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  object-fit: fill !important;
+  box-sizing: border-box !important;
+  user-select: none;
+  pointer-events: none;
+  filter: drop-shadow(0 8px 18px rgba(0, 0, 0, 0.35));
+}
+
+.board-stage .pawn-wrap {
+  position: absolute !important;
+  left: 50% !important;
+  right: auto !important;
+  top: auto !important;
+  height: 6.2% !important;
+  width: auto !important;
+  max-width: none !important;
+  min-height: 20px;
+  margin: 0 !important;
+  padding: 0 !important;
+  display: flex !important;
+  align-items: center !important;
+  justify-content: center !important;
+  transform: translate(-50%, 50%) !important;
+  transition: bottom 1.05s cubic-bezier(0.22, 1, 0.36, 1) !important;
+  z-index: 4;
+  pointer-events: none;
+}
+
+.board-stage .pawn-img {
+  display: block !important;
+  height: 100% !important;
+  width: auto !important;
+  max-width: none !important;
+  flex-shrink: 0;
+  margin: 0 !important;
+  padding: 0 !important;
+  object-fit: contain !important;
+  filter: drop-shadow(0 3px 5px rgba(0, 0, 0, 0.72));
+}
+
+.board-stage .ladders-row[data-count="8"] .ladder-label,
+.board-stage .ladders-row[data-count="9"] .ladder-label,
+.board-stage .ladders-row[data-count="10"] .ladder-label {
+  font-size: clamp(0.56rem, 0.76vw, 0.74rem);
+  padding: 3px 6px;
+  max-width: 88px;
+}
