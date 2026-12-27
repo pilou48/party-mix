@@ -39,10 +39,10 @@ const CALC_BANNER_MS = 1200;           // Durée du bandeau "Pavé mélangé !"
 // --- Constantes Le Funambule (réglages rapides sprites & équilibre) ---
 const FUN_W = 480;
 const FUN_H = 300;
-const FUN_DURATION = 12.0;          // Durée à tenir en secondes
+const FUN_DURATION = 20.0;          // Durée à tenir en secondes
 const FUN_MAX_ANGLE = 30;           // Angle limite avant la chute (±30°)
-const FUN_TAP_DEG = 4;              // Correction par appui flèche gauche/droite
-const FUN_GUST_DEG = 8;             // Poussée d'une rafale de vent
+const FUN_TAP_DEG = 1.5;              // Correction par appui flèche gauche/droite
+const FUN_GUST_DEG = 7;             // Poussée d'une rafale de vent
 const FUN_BAR_W = 0.62;             // Largeur de la barre (% largeur canvas)
 const FUN_BAR_MAX_H = 0.16;         // Hauteur max de la barre (% hauteur canvas)
 const FUN_PAWN_MAX_H = 0.28;        // Hauteur max du pion (% hauteur canvas)
