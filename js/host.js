@@ -10,8 +10,8 @@ import * as cat3 from "./minigames/cat3-collectif.js?v=3";
 import * as cat4 from "./minigames/cat4-duels.js?v=2";
 
 // --- Réglages rapides plateau & roues ---
-const BOARD_SLOT0_PCT = 2.8;     // Centre vertical du barreau 1 (pos = 0)
-const BOARD_SLOT19_PCT = 97.2;   // Centre vertical du barreau 20 (pos = 19)
+const BOARD_SLOT1_PCT = 2.8;     // Centre vertical du barreau 1 (pos = 1)
+const BOARD_SLOT20_PCT = 97.2;   // Centre vertical du barreau 20 (pos = 20)
 const LADDER_FALLBACK_RATIO = 0.16; // Ratio largeur/hauteur estimé avant fin de recadrage
 const ANIM_START_DELAY_MS = 380; // Courte pause à l'ancienne case avant le glissement
 const RESULT_DISPLAY_MS = 6500;  // Temps mort résultats (sans popup sur les échelles)
@@ -164,8 +164,8 @@ function escapeHtml(str) {
 
 function posToBottomPct(pos) {
   const clamped = Math.max(0, Math.min(20, Number(pos || 0)));
-  if (clamped >= 20) return 100.5; // Sommet de l'échelle (victoire)
-  return BOARD_SLOT0_PCT + (clamped / 19) * (BOARD_SLOT19_PCT - BOARD_SLOT0_PCT);
+  if (clamped === 0) return 0; // Pied de l'échelle (avant le 1er barreau)
+  return BOARD_SLOT1_PCT + ((clamped - 1) / 19) * (BOARD_SLOT20_PCT - BOARD_SLOT1_PCT);
 }
 
 function saveKnownPositions(pub) {
@@ -197,7 +197,7 @@ function syncLadderLayout() {
 
   const labelSample = row.querySelector(".ladder-label");
   const labelH = labelSample ? Math.max(24, labelSample.offsetHeight) : 28;
-  const colGapY = 6;
+  const colGapY = 14;
   const topSafe = 18;
   const maxH = Math.max(100, availH - labelH - colGapY - topSafe);
 
