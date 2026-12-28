@@ -3,16 +3,16 @@
  */
 
 const LADDERS = {
-  red:       { name: "Rouge",      hex: "#e53e3e", special: { 4: "bonus", 8: "event", 12: "bonus", 16: "trap" } },
-  orange:    { name: "Orange",     hex: "#dd6b20", special: { 4: "bonus", 8: "event", 11: "bonus", 15: "trap" } },
-  yellow:    { name: "Jaune",      hex: "#ecc94b", special: { 4: "bonus", 8: "event", 12: "bonus", 16: "trap" } },
-  olive:     { name: "Olive",      hex: "#808000", special: { 3: "bonus", 7: "event", 11: "bonus", 15: "trap" } },
-  darkgreen: { name: "Vert foncé", hex: "#2f855a", special: { 3: "bonus", 7: "event", 11: "bonus", 15: "trap" } },
-  cyan:      { name: "Cyan",       hex: "#0bc5ea", special: { 4: "bonus", 8: "event", 12: "bonus", 16: "trap" } },
-  darkblue:  { name: "Bleu foncé", hex: "#2b6cb0", special: { 3: "bonus", 7: "event", 11: "bonus", 15: "trap" } },
-  purple:    { name: "Violet",     hex: "#805ad5", special: { 4: "bonus", 8: "event", 12: "bonus", 16: "trap" } },
-  magenta:   { name: "Magenta",    hex: "#d53f8c", special: { 3: "trap",  7: "bonus", 11: "event", 15: "bonus" } },
-  pink:      { name: "Rose",       hex: "#f687b3", special: { 3: "bonus", 7: "event", 11: "bonus", 15: "trap" } }
+  red:       { name: "Rouge",      hex: "#e53e3e", special: { 5: "bonus", 9: "event", 13: "bonus", 17: "trap" } },
+  orange:    { name: "Orange",     hex: "#dd6b20", special: { 5: "bonus", 9: "event", 12: "bonus", 16: "trap" } },
+  yellow:    { name: "Jaune",      hex: "#ecc94b", special: { 5: "bonus", 9: "event", 13: "bonus", 17: "trap" } },
+  olive:     { name: "Olive",      hex: "#808000", special: { 4: "bonus", 8: "event", 12: "bonus", 16: "trap" } },
+  darkgreen: { name: "Vert foncé", hex: "#2f855a", special: { 4: "bonus", 8: "event", 12: "bonus", 16: "trap" } },
+  cyan:      { name: "Cyan",       hex: "#0bc5ea", special: { 5: "bonus", 9: "event", 13: "bonus", 17: "trap" } },
+  darkblue:  { name: "Bleu foncé", hex: "#2b6cb0", special: { 4: "bonus", 8: "event", 12: "bonus", 16: "trap" } },
+  purple:    { name: "Violet",     hex: "#805ad5", special: { 5: "bonus", 9: "event", 13: "bonus", 17: "trap" } },
+  magenta:   { name: "Magenta",    hex: "#d53f8c", special: { 4: "trap",  8: "bonus", 12: "event", 16: "bonus" } },
+  pink:      { name: "Rose",       hex: "#f687b3", special: { 4: "bonus", 8: "event", 12: "bonus", 16: "trap" } }
 };
 
 const WHEELS = {
