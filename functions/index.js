@@ -1,6 +1,7 @@
 /**
- * SBEUL PARTY v2.7 — Backend Autoritaire (Firebase Cloud Functions v2 + RTDB)
+ * SBEUL PARTY v2.8 — Backend Autoritaire (Firebase Cloud Functions v2 + RTDB)
  * Namespace dédié : /party-game-room/{roomId}
+ * Ajouts : Phase RULES (joueur actif uniquement) + événements bonusEvents
  */
 
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
@@ -195,6 +196,52 @@ function generateStroopItems() {
   return items;
 }
 
+/**
+ * Réinitialise proprement les horodatages et deadlines au lancement réel
+ * (sortie de RULES -> BETTING/PLAYING, ou sortie de BETTING -> PLAYING).
+ */
+function buildGameTimerUpdates(cr, targetPhase, now) {
+  if (targetPhase === "BETTING") {
+    return {
+      "public/phase": "BETTING",
+      "public/currentRound/bettingOpen": true,
+      "public/currentRound/betDeadline": now + 5000,
+      "public/updatedAt": now
+    };
+  }
+
+  const gid = cr.gameId;
+  const g = cr.game || {};
+  const updates = {
+    "public/phase": "PLAYING",
+    "public/currentRound/bettingOpen": false,
+    "public/currentRound/game/startedAt": now,
+    "public/updatedAt": now
+  };
+
+  if (gid === 1) {
+    updates["public/currentRound/game/deadline"] = now + (g.step === "LOCK_BLUFF" ? 10000 : 30000);
+  } else if (gid === 2) {
+    updates["public/currentRound/game/deadline"] = now + 15000;
+  } else if (gid === 8) {
+    updates["public/currentRound/game/deadline"] = now + 15000;
+  } else if (gid === 10 || gid === 11) {
+    updates["public/currentRound/game/deadline"] = now + 90000;
+  } else if (gid === 12) {
+    updates["public/currentRound/game/questionDeadline"] = now + 15000;
+  } else if (gid === 13) {
+    if (g.step === "SELECT_OPPONENT") {
+      updates["public/currentRound/game/selectDeadline"] = now + 15000;
+    } else {
+      updates["public/currentRound/game/moveDeadline"] = now + 15000;
+    }
+  } else if (gid === 14) {
+    updates["public/currentRound/game/deadline"] = now + 35000;
+  }
+
+  return updates;
+}
+
 // --- 1. CRÉATION & LOBBY ---
 
 exports.createRoom = onCall(async (req) => {
@@ -237,7 +284,6 @@ exports.joinRoom = onCall(async (req) => {
   const room = await loadRoom(roomId);
   const pub = room.public;
 
-  // Reconnexion automatique si déjà présent
   if (pub.players && pub.players[uid]) {
     await getRoomRef(roomId).child(`public/players/${uid}/connected`).set(true);
     return { reconnected: true, player: pub.players[uid] };
@@ -322,7 +368,6 @@ exports.startGame = onCall(async (req) => {
     throw new HttpsError("failed-precondition", "Il faut au moins 2 joueurs connectés.");
   }
 
-  // Optionnel : réinitialiser les positions (partie complète)
   const updates = {};
   if (resetPositions || (!testGameId && !testWheelType)) {
     for (const uid of playerIds) {
@@ -338,7 +383,6 @@ exports.startGame = onCall(async (req) => {
     updates["secrets/gameBag"] = Object.keys(MINIGAMES).map(Number);
   }
 
-  // Mode test d'une mini-roue directement depuis le lobby
   if (testWheelType && WHEELS[testWheelType]) {
     const activeUid = playerIds[0];
     updates["public/testMode"] = true;
@@ -349,7 +393,6 @@ exports.startGame = onCall(async (req) => {
     return await spinNextWheelInternal(roomId);
   }
 
-  // Mode test d'un mini-jeu précis (1 à 1 depuis le lobby)
   if (testGameId && MINIGAMES[testGameId]) {
     const activeUid = playerIds[0];
     updates["public/testMode"] = true;
@@ -358,7 +401,6 @@ exports.startGame = onCall(async (req) => {
     return await prepareMinigameRound(roomId, activeUid, Number(testGameId), true);
   }
 
-  // Partie complète normale : Phase 1 (Choix du mini-jeu)
   const activeUid = playerIds[0];
   const { choices, nextBag } = drawTwoGames(Object.keys(MINIGAMES).map(Number));
   updates["public/testMode"] = false;
@@ -368,6 +410,9 @@ exports.startGame = onCall(async (req) => {
     roundId: `r1_${Date.now()}`,
     activeUid,
     choices,
+    isBonusTurn: false,
+    bonusTurnNotice: null,
+    bonusEvents: [],
     deadline: Date.now() + 10000
   };
   updates["secrets/gameBag"] = nextBag;
@@ -397,17 +442,61 @@ exports.selectMinigame = onCall(async (req) => {
   const choices = pub.currentRound.choices || [];
   const chosenId = choices.includes(Number(gameId)) ? Number(gameId) : randItem(choices);
 
-  // Consommer uniquement le jeu choisi dans le sac
   const currentBag = (room.secrets && room.secrets.gameBag) || Object.keys(MINIGAMES).map(Number);
   const nextBag = currentBag.filter(id => id !== chosenId);
   await getRoomRef(roomId).child("secrets/gameBag").set(nextBag);
 
-  return await prepareMinigameRound(roomId, pub.currentRound.activeUid, chosenId, false);
+  const roundMeta = {
+    isBonusTurn: Boolean(pub.currentRound.isBonusTurn),
+    bonusTurnNotice: pub.currentRound.bonusTurnNotice || null,
+    bonusEvents: Array.isArray(pub.currentRound.bonusEvents) ? pub.currentRound.bonusEvents : []
+  };
+
+  return await prepareMinigameRound(roomId, pub.currentRound.activeUid, chosenId, false, roundMeta);
 });
 
-// --- PRÉPARATION D'UNE MANCHE DE MINI-JEU ---
+// --- 3b. SORTIE DE L'ÉCRAN DE RÈGLES (EXCLUSIVEMENT JOUEUR ACTIF) ---
 
-async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
+exports.startRound = onCall(async (req) => {
+  if (!req.auth) throw new HttpsError("unauthenticated", "Auth requise.");
+  const { roomId } = req.data || {};
+  const room = await loadRoom(roomId);
+  const pub = room.public;
+  const cr = pub.currentRound;
+
+  if (pub.phase !== "RULES" || !cr) {
+    throw new HttpsError("failed-precondition", "La manche n'est pas sur l'écran des règles.");
+  }
+  if (cr.activeUid !== req.auth.uid) {
+    throw new HttpsError("permission-denied", "Seul le joueur actif peut lancer le mini-jeu.");
+  }
+
+  const ref = getRoomRef(roomId);
+  const rulesRef = ref.child("public/currentRound/rulesState");
+  const tx = await rulesRef.transaction((cur) => {
+    if (cur === null) return null;
+    if (cur !== "OPEN") return;
+    return "STARTED";
+  }, undefined, false);
+
+  if (!tx.committed || tx.snapshot.val() !== "STARTED") {
+    return { ok: true, alreadyStarted: true };
+  }
+
+  try {
+    const targetPhase = cr.afterRulesPhase === "BETTING" ? "BETTING" : "PLAYING";
+    const updates = buildGameTimerUpdates(cr, targetPhase, Date.now());
+    await ref.update(updates);
+    return { ok: true, phase: targetPhase };
+  } catch (err) {
+    await rulesRef.set("OPEN").catch(() => {});
+    throw err;
+  }
+});
+
+// --- PRÉPARATION D'UNE MANCHE DE MINI-JEU (OUVRE TOUJOURS SUR RULES) ---
+
+async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode, roundMeta = {}) {
   const room = await loadRoom(roomId);
   const pub = room.public;
   const playerIds = getOrderedPlayerIds(pub);
@@ -416,34 +505,28 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
   const meta = MINIGAMES[gameId];
   const roundId = `r${pub.roundNumber || 1}_g${gameId}_${Date.now()}`;
 
-  // Attribution des rôles
   const roles = {};
   roles[activeUid] = "active";
 
   if (gameId === 4) {
-    // Réflexe Éclair : 1 Piégeur aléatoire parmi les autres
     const trapper = randItem(others);
     roles[trapper] = "trapper";
     others.filter(id => id !== trapper).forEach(id => { roles[id] = "bettor"; });
   } else if (gameId === 7 || gameId === 8) {
-    // Piège des Couleurs & Calcul Express : 1 seul Saboteur aléatoire, les autres parient
     const saboteur = randItem(others);
     roles[saboteur] = "saboteur";
     others.filter(id => id !== saboteur).forEach(id => { roles[id] = "bettor"; });
   } else if (gameId === 13) {
-    // Pierre-Feuille-Ciseaux : auto à 2 joueurs, choix par le joueur actif à 3+
     if (is2P) {
       roles[others[0]] = "duelist";
     } else {
       others.forEach(id => { roles[id] = "candidate"; });
     }
   } else if (gameId === 14) {
-    // Clavier Fou : adversaire tiré au sort (à 2P : l'autre joueur)
     const opp = randItem(others);
     roles[opp] = "duelist";
     others.filter(id => id !== opp).forEach(id => { roles[id] = "bettor"; });
   } else if (gameId === 15) {
-    // La Bombe : 2 à 4 participants
     const maxExtra = Math.min(3, others.length);
     const shuffled = shuffle(others);
     const participants = shuffled.slice(0, maxExtra);
@@ -457,11 +540,10 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
     others.forEach(id => { roles[id] = "player"; });
   }
 
-  // Déterminer si une fenêtre de pari s'ouvre
   const bettors = Object.keys(roles).filter(uid => roles[uid] === "bettor");
   const canBet = meta.betting && bettors.length > 0 && !(is2P && [3, 4, 6, 7, 8, 9, 13, 14, 15].includes(gameId));
+  const afterRulesPhase = canBet ? "BETTING" : "PLAYING";
 
-  // Préparation des données spécifiques au jeu (publiques vs secrètes)
   const gamePublic = { startedAt: Date.now() };
   const gameSecret = {};
   const privateWrites = {};
@@ -469,14 +551,14 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
   if (gameId === 1) {
     gamePublic.question = randItem(VERITE_QUESTIONS);
     gamePublic.step = is2P ? "LOCK_BLUFF" : "SPEAK";
-    gamePublic.deadline = Date.now() + (is2P ? 10000 : 30000);
+    gamePublic.deadline = null;
     gameSecret.votes = {};
   } else if (gameId === 2) {
     const item = randItem(POTES_QCM);
     gamePublic.question = item.q;
     gamePublic.choices = item.choices;
     gamePublic.step = "ACTIVE_PICK";
-    gamePublic.deadline = Date.now() + 15000;
+    gamePublic.deadline = null;
     gameSecret.guesses = {};
   } else if (gameId === 3) {
     gamePublic.targetObstacles = 10;
@@ -507,13 +589,13 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
     gamePublic.shuffleSeed = 1;
     gamePublic.lastShuffleAt = 0;
     gamePublic.shuffleCooldownUntil = 0;
-    gamePublic.deadline = Date.now() + (canBet ? 5000 : 0) + 15000;
+    gamePublic.deadline = null;
   } else if (gameId === 9) {
     gamePublic.durationSec = 12;
     gamePublic.gustsLeft = 4;
   } else if (gameId === 10) {
     const word = randItem(MIME_ANIMALS);
-    gamePublic.deadline = Date.now() + 90000;
+    gamePublic.deadline = null;
     gamePublic.foundCount = 0;
     gameSecret.word = word;
     gameSecret.attempts = {};
@@ -522,7 +604,7 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
     privateWrites[activeUid] = { secretWord: word };
   } else if (gameId === 11) {
     const word = randItem(PICTIONARY_OBJECTS);
-    gamePublic.deadline = Date.now() + 90000;
+    gamePublic.deadline = null;
     gamePublic.foundCount = 0;
     gameSecret.word = word;
     gameSecret.attempts = {};
@@ -538,7 +620,6 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
     const selected = pool.slice(0, totalQuestions);
     const quizScores = {};
     playerIds.forEach(u => { quizScores[u] = 0; });
-    const qStart = Date.now() + (canBet ? 5000 : 0);
 
     gamePublic.step = "QUESTION";
     gamePublic.questionIndex = 0;
@@ -551,7 +632,7 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
     gamePublic.buzzedUids = {};
     gamePublic.hasError = false;
     gamePublic.wrongInfo = null;
-    gamePublic.questionDeadline = qStart + 15000;
+    gamePublic.questionDeadline = null;
     gamePublic.answerDeadline = null;
     gamePublic.revealDeadline = null;
     gamePublic.lastReveal = null;
@@ -574,13 +655,13 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
       gamePublic.scores = { [activeUid]: 0, [duelist]: 0 };
       gamePublic.lockState = "PLAY";
       gamePublic.selectDeadline = null;
-      gamePublic.moveDeadline = Date.now() + 15000;
+      gamePublic.moveDeadline = null;
     } else {
       gamePublic.step = "SELECT_OPPONENT";
       gamePublic.duelists = [activeUid];
       gamePublic.scores = {};
       gamePublic.lockState = "SELECT";
-      gamePublic.selectDeadline = Date.now() + 15000;
+      gamePublic.selectDeadline = null;
       gamePublic.moveDeadline = null;
     }
   } else if (gameId === 14) {
@@ -588,7 +669,7 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
     gamePublic.duelists = [activeUid, duelist];
     gamePublic.phrase = randItem(CLAVIER_PHRASES);
     gamePublic.progress = { [activeUid]: 0, [duelist]: 0 };
-    gamePublic.deadline = Date.now() + (canBet ? 5000 : 0) + 35000;
+    gamePublic.deadline = null;
   } else if (gameId === 15) {
     const parts = [activeUid, ...Object.keys(roles).filter(u => roles[u] === "participant")];
     const [minT, maxT] = parts.length === 2 ? [7, 15] : parts.length === 3 ? [9, 18] : [11, 22];
@@ -599,7 +680,6 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
     gameSecret.threshold = randInt(minT, maxT);
   }
 
-  const nextPhase = canBet ? "BETTING" : "PLAYING";
   const currentRound = {
     roundId,
     gameId,
@@ -610,13 +690,18 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
     roles,
     is2P,
     bettingOpen: canBet,
-    betDeadline: canBet ? Date.now() + 5000 : null,
+    betDeadline: null,
     betsCount: 0,
+    rulesState: "OPEN",
+    afterRulesPhase,
+    isBonusTurn: Boolean(roundMeta && roundMeta.isBonusTurn),
+    bonusTurnNotice: (roundMeta && roundMeta.bonusTurnNotice) || null,
+    bonusEvents: Array.isArray(roundMeta && roundMeta.bonusEvents) ? roundMeta.bonusEvents : [],
     game: gamePublic
   };
 
   const updates = {
-    "public/phase": nextPhase,
+    "public/phase": "RULES",
     "public/currentRound": currentRound,
     "public/updatedAt": Date.now(),
     "secrets/round": {
@@ -628,7 +713,7 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode) {
   };
 
   await getRoomRef(roomId).update(updates);
-  return { ok: true, phase: nextPhase, roundId, gameId };
+  return { ok: true, phase: "RULES", afterRulesPhase, roundId, gameId };
 }
 
 // --- 4. PARIS (PHASE 2) ---
@@ -1203,7 +1288,7 @@ exports.submitAction = onCall(async (req) => {
 
       const moveRef = ref.child(`secrets/round/game/moves/${uid}`);
       const mTx = await moveRef.transaction((cur) => {
-        if (cur) return; // Déjà joué sur cette manche
+        if (cur) return;
         return move;
       }, undefined, false);
       if (!mTx.committed || mTx.snapshot.val() !== move) {
@@ -1294,22 +1379,13 @@ exports.advancePhase = onCall(async (req) => {
     throw new HttpsError("permission-denied", "Réservé à l'Hôte.");
   }
 
-  if (pub.phase === "BETTING") {
-    const updates = {
-      "public/phase": "PLAYING",
-      "public/currentRound/bettingOpen": false,
-      "public/currentRound/game/startedAt": Date.now(),
-      "public/updatedAt": Date.now()
-    };
-    if (pub.currentRound && pub.currentRound.gameId === 8) {
-      updates["public/currentRound/game/deadline"] = Date.now() + 15000;
-    }
-    if (pub.currentRound && pub.currentRound.gameId === 12) {
-      updates["public/currentRound/game/questionDeadline"] = Date.now() + 15000;
-    }
-    if (pub.currentRound && pub.currentRound.gameId === 13) {
-      updates["public/currentRound/game/moveDeadline"] = Date.now() + 15000;
-    }
+  // Sécurité : seul le joueur actif peut quitter l'écran RULES (via startRound)
+  if (pub.phase === "RULES") {
+    return { ok: false, reason: "ACTIVE_PLAYER_ONLY" };
+  }
+
+  if (pub.phase === "BETTING" && pub.currentRound) {
+    const updates = buildGameTimerUpdates(pub.currentRound, "PLAYING", Date.now());
     await getRoomRef(roomId).update(updates);
     return { ok: true, phase: "PLAYING" };
   }
@@ -1872,6 +1948,7 @@ async function concludeRound(roomId, roleScores, outcome, summary) {
   const playerIds = getOrderedPlayerIds(pub);
 
   const deltas = {};
+  const bonusEvents = [];
   const updates = {};
   const wheelQueue = [];
 
@@ -1879,14 +1956,30 @@ async function concludeRound(roomId, roleScores, outcome, summary) {
     const p = { ...pub.players[uid] };
     let delta = roleScores[uid] || 0;
 
+    // Double Mise : +1 uniquement sur un gain positif de rôle
     if (delta > 0 && p.doubleMise) {
       delta += 1;
       p.doubleMise = false;
+      bonusEvents.push({
+        uid,
+        pseudo: p.pseudo,
+        type: "double",
+        action: "used",
+        text: `${p.pseudo} utilise Double Mise (+1 échelon bonus → +${delta})`
+      });
     }
 
+    // Résolution des paris (distincts du rôle, annulés si DRAW)
     if (cr.roles[uid] === "bettor") {
       if (p.brake) {
         p.brake = false;
+        bonusEvents.push({
+          uid,
+          pseudo: p.pseudo,
+          type: "brake",
+          action: "used",
+          text: `Coup de frein de ${p.pseudo} consommé (pari bloqué cette manche)`
+        });
       } else if (bets[uid] && outcome !== "DRAW") {
         const wonBet = bets[uid] === outcome;
         if (wonBet && delta === 0) delta = 1;
@@ -1894,9 +1987,18 @@ async function concludeRound(roomId, roleScores, outcome, summary) {
       }
     }
 
+    // Bouclier : absorbe tout recul négatif effectivement applicable
     if (delta < 0 && p.pos > 0 && p.shield) {
+      const blocked = delta;
       delta = 0;
       p.shield = false;
+      bonusEvents.push({
+        uid,
+        pseudo: p.pseudo,
+        type: "shield",
+        action: "used",
+        text: `Bouclier de ${p.pseudo} brisé ! (${blocked} absorbé)`
+      });
     }
 
     const oldPos = p.pos;
@@ -1921,12 +2023,12 @@ async function concludeRound(roomId, roleScores, outcome, summary) {
   });
 
   updates["public/phase"] = "ROUND_RESULT";
-  updates["public/currentRound/result"] = { outcome, summary, deltas };
+  updates["public/currentRound/result"] = { outcome, summary, deltas, bonusEvents };
   updates["public/wheelQueue"] = wheelQueue;
   updates["public/updatedAt"] = Date.now();
 
   await getRoomRef(roomId).update(updates);
-  return { ok: true, phase: "ROUND_RESULT", deltas, summary };
+  return { ok: true, phase: "ROUND_RESULT", deltas, summary, bonusEvents };
 }
 
 // --- 7. MINI-ROUES SPÉCIALES & REBONDS ---
@@ -1963,6 +2065,7 @@ async function spinNextWheelInternal(roomId) {
   };
 
   let detail = chosen.desc;
+  const bonusEvents = [];
   const playerIds = getOrderedPlayerIds(pub);
 
   if (chosen.id === "boost") {
@@ -1976,7 +2079,14 @@ async function spinNextWheelInternal(roomId) {
   } else if (chosen.id === "slip") {
     if (p.pos > 0 && p.shield) {
       updates[`public/players/${p.uid}/shield`] = false;
-      detail = "Bouclier brisé ! Glissade bloquée.";
+      detail = `Bouclier de ${p.pseudo} brisé ! Glissade (-2) bloquée.`;
+      bonusEvents.push({
+        uid: p.uid,
+        pseudo: p.pseudo,
+        type: "shield",
+        action: "used",
+        text: `Bouclier de ${p.pseudo} brisé ! Glissade (-2) bloquée`
+      });
     } else {
       const newPos = clamp(p.pos - 2);
       updates[`public/players/${p.uid}/pos`] = newPos;
@@ -1985,13 +2095,29 @@ async function spinNextWheelInternal(roomId) {
   } else if (chosen.id === "brake") {
     if (p.shield) {
       updates[`public/players/${p.uid}/shield`] = false;
-      detail = "Bouclier brisé ! Coup de frein annulé.";
+      detail = `Bouclier de ${p.pseudo} brisé ! Coup de frein annulé.`;
+      bonusEvents.push({
+        uid: p.uid,
+        pseudo: p.pseudo,
+        type: "shield",
+        action: "used",
+        text: `Bouclier de ${p.pseudo} brisé ! Coup de frein annulé`
+      });
     } else {
       updates[`public/players/${p.uid}/brake`] = true;
     }
   } else if (chosen.id === "poison") {
+    let shieldBlocked = false;
     if (p.pos > 0 && p.shield) {
+      shieldBlocked = true;
       updates[`public/players/${p.uid}/shield`] = false;
+      bonusEvents.push({
+        uid: p.uid,
+        pseudo: p.pseudo,
+        type: "shield",
+        action: "used",
+        text: `Bouclier de ${p.pseudo} brisé ! Poison (-1) bloqué`
+      });
     } else {
       updates[`public/players/${p.uid}/pos`] = clamp(p.pos - 1);
     }
@@ -1999,7 +2125,9 @@ async function spinNextWheelInternal(roomId) {
     const minPos = Math.min(...others.map(o => o.pos));
     const beneficiary = randItem(others.filter(o => o.pos === minPos));
     updates[`public/players/${beneficiary.uid}/pos`] = clamp(beneficiary.pos + 1);
-    detail = `-1 pour ${p.pseudo}, +1 pour ${beneficiary.pseudo} !`;
+    detail = shieldBlocked
+      ? `Bouclier brisé (-1 bloqué pour ${p.pseudo}), +1 pour ${beneficiary.pseudo} !`
+      : `-1 pour ${p.pseudo}, +1 pour ${beneficiary.pseudo} !`;
   } else if (chosen.id === "swap") {
     const targetUid = randItem(playerIds.filter(u => u !== p.uid));
     const tPos = pub.players[targetUid].pos;
@@ -2013,11 +2141,26 @@ async function spinNextWheelInternal(roomId) {
       if (u === p.uid) checkRebound(entry, p.color, np, queue);
     }
   } else if (chosen.id === "quake") {
+    const shieldedNames = [];
     for (const u of playerIds) {
       if (u === p.uid) continue;
       const op = pub.players[u];
-      if (op.pos > 0 && op.shield) updates[`public/players/${u}/shield`] = false;
-      else updates[`public/players/${u}/pos`] = clamp(op.pos - 1);
+      if (op.pos > 0 && op.shield) {
+        updates[`public/players/${u}/shield`] = false;
+        shieldedNames.push(op.pseudo);
+        bonusEvents.push({
+          uid: op.uid,
+          pseudo: op.pseudo,
+          type: "shield",
+          action: "used",
+          text: `Bouclier de ${op.pseudo} brisé ! Séisme (-1) bloqué`
+        });
+      } else {
+        updates[`public/players/${u}/pos`] = clamp(op.pos - 1);
+      }
+    }
+    if (shieldedNames.length > 0) {
+      detail = `${chosen.desc} (${shieldedNames.join(", ")} protégé${shieldedNames.length > 1 ? "s" : ""} par Bouclier !)`;
     }
   } else if (chosen.id === "pickpocket") {
     const others = playerIds.filter(u => u !== p.uid).map(u => pub.players[u]);
@@ -2026,9 +2169,20 @@ async function spinNextWheelInternal(roomId) {
     updates[`public/players/${p.uid}/pos`] = newPos;
     if (p.pos <= maxPos) {
       const target = randItem(others.filter(o => o.pos === maxPos));
-      if (target.pos > 0 && target.shield) updates[`public/players/${target.uid}/shield`] = false;
-      else updates[`public/players/${target.uid}/pos`] = clamp(target.pos - 1);
-      detail = `${p.pseudo} vole 1 échelon à ${target.pseudo} !`;
+      if (target.pos > 0 && target.shield) {
+        updates[`public/players/${target.uid}/shield`] = false;
+        detail = `${p.pseudo} avance de +1 et brise le Bouclier de ${target.pseudo} !`;
+        bonusEvents.push({
+          uid: target.uid,
+          pseudo: target.pseudo,
+          type: "shield",
+          action: "used",
+          text: `Bouclier de ${target.pseudo} brisé ! Vol (-1) bloqué`
+        });
+      } else {
+        updates[`public/players/${target.uid}/pos`] = clamp(target.pos - 1);
+        detail = `${p.pseudo} vole 1 échelon à ${target.pseudo} !`;
+      }
     }
   } else if (chosen.id === "coinflip") {
     const win = Math.random() < 0.5;
@@ -2039,7 +2193,14 @@ async function spinNextWheelInternal(roomId) {
       checkRebound(entry, p.color, np, queue);
     } else if (p.pos > 0 && p.shield) {
       updates[`public/players/${p.uid}/shield`] = false;
-      detail = "FACE ! Mais le Bouclier absorbe le -2 !";
+      detail = `FACE ! Mais le Bouclier de ${p.pseudo} absorbe le -2 !`;
+      bonusEvents.push({
+        uid: p.uid,
+        pseudo: p.pseudo,
+        type: "shield",
+        action: "used",
+        text: `Bouclier de ${p.pseudo} brisé ! Face (-2) bloquée`
+      });
     } else {
       const np = clamp(p.pos - 2);
       updates[`public/players/${p.uid}/pos`] = np;
@@ -2057,11 +2218,12 @@ async function spinNextWheelInternal(roomId) {
     pseudo: p.pseudo,
     type: entry.type,
     effect: chosen,
-    detail
+    detail,
+    bonusEvents
   };
 
   await getRoomRef(roomId).update(updates);
-  return { ok: true, phase: "WHEELS", effect: chosen };
+  return { ok: true, phase: "WHEELS", effect: chosen, bonusEvents };
 }
 
 function checkRebound(entry, color, newPos, queue) {
@@ -2093,11 +2255,13 @@ async function checkVictoryAndNextTurn(roomId) {
   let nextTurnIndex = (pub.turnIndex || 0) + 1;
   let bonusQueue = [...(pub.bonusTurnQueue || [])];
   let nextActiveUid;
+  let triggeredBonusTurn = false;
 
   if (nextTurnIndex >= playerIds.length) {
     if (bonusQueue.length > 0) {
       nextActiveUid = bonusQueue.shift();
       nextTurnIndex = playerIds.length;
+      triggeredBonusTurn = true;
     } else {
       nextTurnIndex = 0;
       nextActiveUid = playerIds[0];
@@ -2110,21 +2274,33 @@ async function checkVictoryAndNextTurn(roomId) {
   const { choices, nextBag } = drawTwoGames(bag);
   const nextRoundNumber = (pub.roundNumber || 0) + 1;
 
+  const bonusPseudo = (pub.players[nextActiveUid] && pub.players[nextActiveUid].pseudo) || "Joueur";
+  const nextRound = {
+    roundId: `r${nextRoundNumber}_${Date.now()}`,
+    activeUid: nextActiveUid,
+    choices,
+    isBonusTurn: triggeredBonusTurn,
+    bonusTurnNotice: triggeredBonusTurn ? `⚡ Tour Bonus de ${bonusPseudo} !` : null,
+    bonusEvents: triggeredBonusTurn ? [{
+      uid: nextActiveUid,
+      pseudo: bonusPseudo,
+      type: "bonusturn",
+      action: "used",
+      text: `${bonusPseudo} utilise son Tour Bonus !`
+    }] : [],
+    deadline: Date.now() + 10000
+  };
+
   await getRoomRef(roomId).update({
     "public/phase": "CHOOSE_GAME",
     "public/turnIndex": nextTurnIndex,
     "public/bonusTurnQueue": bonusQueue,
     "public/roundNumber": nextRoundNumber,
     "public/activeWheel": null,
-    "public/currentRound": {
-      roundId: `r${nextRoundNumber}_${Date.now()}`,
-      activeUid: nextActiveUid,
-      choices,
-      deadline: Date.now() + 10000
-    },
+    "public/currentRound": nextRound,
     "secrets/gameBag": nextBag,
     "public/updatedAt": Date.now()
   });
 
-  return { ok: true, phase: "CHOOSE_GAME", nextActiveUid };
+  return { ok: true, phase: "CHOOSE_GAME", nextActiveUid, isBonusTurn: triggeredBonusTurn };
 }
