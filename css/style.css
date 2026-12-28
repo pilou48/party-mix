@@ -2515,7 +2515,7 @@ canvas.game-canvas {
   display: flex !important;
   align-items: center !important;
   justify-content: center !important;
-  transform: translate(-50%, 50%) !important;
+  transform: translate(-50%, calc(50% - 2px)) !important;
   transition: bottom 1.05s cubic-bezier(0.22, 1, 0.36, 1) !important;
   z-index: 4;
   pointer-events: none;
