@@ -2453,7 +2453,7 @@ canvas.game-canvas {
   flex-direction: column !important;
   align-items: center !important;
   justify-content: flex-end !important;
-  gap: 6px !important;
+  gap: 14px !important;
   margin: 0 !important;
   padding: 0 !important;
 }
@@ -2493,10 +2493,10 @@ canvas.game-canvas {
   left: 50% !important;
   right: auto !important;
   top: auto !important;
-  height: 6.2% !important;
+  height: 4.5% !important;
   width: auto !important;
   max-width: none !important;
-  min-height: 20px;
+  min-height: 16px !important;
   margin: 0 !important;
   padding: 0 !important;
   display: flex !important;
