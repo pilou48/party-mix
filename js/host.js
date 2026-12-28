@@ -4,38 +4,21 @@
 
 import { callFn, showToast } from "./firebase-init.js";
 import { audio } from "./audio.js";
+import { MINIGAME_LIST, BONUS_INFO, MINIGAME_RULES } from "./rules-data.js?v=1";
 import * as cat1 from "./minigames/cat1-social.js";
 import * as cat2 from "./minigames/cat2-solo.js?v=10";
 import * as cat3 from "./minigames/cat3-collectif.js?v=3";
 import * as cat4 from "./minigames/cat4-duels.js?v=2";
 
 // --- Réglages rapides plateau & roues ---
-const BOARD_SLOT1_PCT = 2.8;     // Centre vertical du barreau 1 (pos = 1)
-const BOARD_SLOT20_PCT = 97.2;   // Centre vertical du barreau 20 (pos = 20)
+const BOARD_SLOT1_PCT = 2.8;        // Centre vertical du barreau 1 (pos = 1)
+const BOARD_SLOT20_PCT = 97.2;      // Centre vertical du barreau 20 (pos = 20)
 const LADDER_FALLBACK_RATIO = 0.16; // Ratio largeur/hauteur estimé avant fin de recadrage
-const ANIM_START_DELAY_MS = 380; // Courte pause à l'ancienne case avant le glissement
-const RESULT_DISPLAY_MS = 6500;  // Temps mort résultats (sans popup sur les échelles)
-const WHEEL_DISPLAY_MS = 11000;  // Durée d'affichage de la fiche détaillée de roue
-const WHEEL_MOVE_MS = 3400;      // Temps mort après fermeture de la roue (avec déplacement)
-const WHEEL_BADGE_MS = 2000;     // Temps mort court après une roue de badge (sans déplacement)
-
-const MINIGAME_LIST = [
-  { id: 1,  name: "1. Vérité du Groupe",        thumb: "thumb-01.webp" },
-  { id: 2,  name: "2. Tu Connais tes Potes ?",  thumb: "thumb-02.webp" },
-  { id: 3,  name: "3. Flappy Climb",            thumb: "thumb-03.webp" },
-  { id: 4,  name: "4. Réflexe Éclair",          thumb: "thumb-04.webp" },
-  { id: 5,  name: "5. Mémoire 9 Cartes",        thumb: "thumb-05.webp" },
-  { id: 6,  name: "6. Le Chrono Aveugle",       thumb: "thumb-06.webp" },
-  { id: 7,  name: "7. Piège des Couleurs",      thumb: "thumb-07.webp" },
-  { id: 8,  name: "8. Calcul Express",          thumb: "thumb-08.webp" },
-  { id: 9,  name: "9. Le Funambule",            thumb: "thumb-09.webp" },
-  { id: 10, name: "10. Le Mime — Animaux",      thumb: "thumb-10.webp" },
-  { id: 11, name: "11. Pictionary — Objets",    thumb: "thumb-11.webp" },
-  { id: 12, name: "12. Quiz Buzzer",            thumb: "thumb-12.webp" },
-  { id: 13, name: "13. Pierre-Feuille-Ciseaux", thumb: "thumb-13.webp" },
-  { id: 14, name: "14. Clavier Fou",            thumb: "thumb-14.webp" },
-  { id: 15, name: "15. La Bombe",               thumb: "thumb-15.webp" }
-];
+const ANIM_START_DELAY_MS = 380;    // Courte pause à l'ancienne case avant le glissement
+const RESULT_DISPLAY_MS = 6500;     // Temps mort résultats (sans popup sur les échelles)
+const WHEEL_DISPLAY_MS = 11000;     // Durée d'affichage de la fiche détaillée de roue
+const WHEEL_MOVE_MS = 3400;         // Temps mort après fermeture de la roue (avec déplacement)
+const WHEEL_BADGE_MS = 2000;        // Temps mort court après une roue de badge (sans déplacement)
 
 const WHEEL_TYPE_META = {
   bonus: { label: "★ ROUE BONUS",      img: "wheel-bonus.png", cls: "is-bonus" },
@@ -130,7 +113,6 @@ let lastRenderedBoardKey = null;
 let fsListenerBound = false;
 let resizeListenerBound = false;
 
-// Dernier état / conteneur (utile pour enchaîner carte roue -> temps mort plateau)
 let latestHostContainer = null;
 let latestHostState = null;
 
@@ -140,6 +122,7 @@ let animStartPositions = {};
 let animTargetPositions = {};
 let animDeltaBadges = {};
 let animHasTriggered = false;
+let currentResultWaitMs = RESULT_DISPLAY_MS;
 
 // État spécifique aux roues (temps 1: fiche détaillée / temps 2: déplacement dégagé)
 let wheelSubStage = "CARD"; // "CARD" | "MOVE"
@@ -175,10 +158,24 @@ function saveKnownPositions(pub) {
   });
 }
 
-/**
- * Calcule une hauteur unique pour toutes les échelles et ajuste chaque .ladder-track
- * au ratio exact de son PNG recadré (zéro espace vide autour de l'échelle).
- */
+function buildBonusEventChipHtml(ev) {
+  const info = BONUS_INFO[ev.type] || { cls: "", icon: null, emoji: "✨" };
+  const visual = info.icon
+    ? '<img src="' + info.icon + '" alt="" />'
+    : '<span>' + info.emoji + '</span>';
+  return '<span class="bonus-event-chip ' + info.cls + '">' +
+    visual +
+    '<span>' + escapeHtml(ev.text || "") + '</span>' +
+  '</span>';
+}
+
+function buildBonusEventsStripHtml(events) {
+  if (!Array.isArray(events) || events.length === 0) return "";
+  return '<div class="bonus-events-strip">' +
+    events.map(buildBonusEventChipHtml).join("") +
+  '</div>';
+}
+
 function syncLadderLayout() {
   const row = document.querySelector(".board-stage .ladders-row");
   if (!row) return;
@@ -256,7 +253,6 @@ function getTrimmedSprite(src, isLadder) {
         tctx.drawImage(img, 0, 0, sw, sh);
         const data = tctx.getImageData(0, 0, sw, sh).data;
 
-        // Comptage par ligne/colonne pour ignorer ombres floues et pixels parasites
         const alphaMin = isLadder ? 150 : 90;
         const rowCounts = new Int32Array(sh);
         const colCounts = new Int32Array(sw);
@@ -617,6 +613,9 @@ export function renderHost(container, state) {
     case "CHOOSE_GAME":
       saveKnownPositions(pub);
       return renderChooseGameBoard(container, state, phaseKey);
+    case "RULES":
+      saveKnownPositions(pub);
+      return renderRulesBoard(container, state, phaseKey);
     case "BETTING":
       saveKnownPositions(pub);
       return renderBetting(container, state);
@@ -654,6 +653,9 @@ function handlePhaseTransition(pub, roomId) {
     startBoardCountdown(delay, () => {
       callFn("selectMinigame", { roomId }).catch(() => {});
     });
+  } else if (pub.phase === "RULES") {
+    // Aucun chrono auto : seul le joueur actif peut quitter cet écran depuis son téléphone
+    audio.playBgm(getBoardBgm(pub), 0.25);
   } else if (pub.phase === "BETTING") {
     audio.playBetsJingle();
     const betDeadline = pub.currentRound && pub.currentRound.betDeadline ? pub.currentRound.betDeadline : Date.now() + 5000;
@@ -668,6 +670,13 @@ function handlePhaseTransition(pub, roomId) {
   } else if (pub.phase === "ROUND_RESULT") {
     const cr = pub.currentRound || {};
     const deltas = (cr.result && cr.result.deltas) || {};
+    const bonusEvents = (cr.result && Array.isArray(cr.result.bonusEvents)) ? cr.result.bonusEvents : [];
+    const usedByUid = {};
+    bonusEvents.forEach(ev => {
+      if (!usedByUid[ev.uid]) usedByUid[ev.uid] = [];
+      usedByUid[ev.uid].push(ev.type);
+    });
+
     const players = getOrderedPlayers(pub);
     animStartPositions = {};
     animTargetPositions = {};
@@ -681,19 +690,28 @@ function handlePhaseTransition(pub, roomId) {
       const oldPos = Math.max(0, Math.min(20, newPos - d));
       animStartPositions[p.uid] = oldPos;
       animTargetPositions[p.uid] = newPos;
+
+      const usedTypes = usedByUid[p.uid] || [];
       if (d !== 0) {
+        const hasDouble = usedTypes.includes("double") && d > 0;
         animDeltaBadges[p.uid] = {
-          text: d > 0 ? "+" + d : String(d),
+          text: (d > 0 ? "+" + d : String(d)) + (hasDouble ? " · ×2" : ""),
           cls: d > 0 ? "is-pos" : "is-neg"
         };
+      } else if (usedTypes.includes("shield")) {
+        animDeltaBadges[p.uid] = { text: "🛡️", cls: "is-neutral" };
+      } else if (usedTypes.includes("brake")) {
+        animDeltaBadges[p.uid] = { text: "🛑", cls: "is-neg" };
       }
       lastKnownPositions[p.uid] = newPos;
     });
 
+    currentResultWaitMs = bonusEvents.length > 0 ? RESULT_DISPLAY_MS + 2000 : RESULT_DISPLAY_MS;
+
     audio.playScoresJingle();
     audio.playBgm(getBoardBgm(pub), 0.35);
     triggerPawnSlideAnimation();
-    startBoardCountdown(RESULT_DISPLAY_MS, () => {
+    startBoardCountdown(currentResultWaitMs, () => {
       callFn("advancePhase", { roomId }).catch(() => {});
     });
   } else if (pub.phase === "WHEELS" && pub.activeWheel) {
@@ -707,6 +725,10 @@ function handlePhaseTransition(pub, roomId) {
     const w = pub.activeWheel;
     const effId = w.effect && w.effect.id ? w.effect.id : "";
     const detailTxt = String(w.detail || "");
+    const evs = Array.isArray(w.bonusEvents) ? w.bonusEvents : [];
+    const shieldUsedUids = new Set(evs.filter(ev => ev.type === "shield").map(ev => ev.uid));
+    if (shieldUsedUids.size > 0) wheelHasMovement = true;
+
     const players = getOrderedPlayers(pub);
 
     players.forEach(p => {
@@ -722,11 +744,13 @@ function handlePhaseTransition(pub, roomId) {
           text: effId === "swap" ? "⇄ " + (d > 0 ? "+" + d : d) : (d > 0 ? "+" + d : String(d)),
           cls: d > 0 ? "is-pos" : "is-neg"
         };
+      } else if (shieldUsedUids.has(p.uid)) {
+        animDeltaBadges[p.uid] = { text: "🛡️", cls: "is-neutral" };
       } else if (p.uid === w.uid) {
         if (effId === "shield") animDeltaBadges[p.uid] = { text: "🛡️", cls: "is-neutral" };
         else if (effId === "double") animDeltaBadges[p.uid] = { text: "×2", cls: "is-neutral" };
         else if (effId === "brake") animDeltaBadges[p.uid] = { text: "🛑", cls: "is-neg" };
-        else if (effId === "bonusturn") animDeltaBadges[p.uid] = { text: "+1 tour", cls: "is-pos" };
+        else if (effId === "bonusturn") animDeltaBadges[p.uid] = { text: "⚡ +1 tour", cls: "is-pos" };
         else if (/bouclier/i.test(detailTxt)) animDeltaBadges[p.uid] = { text: "🛡️", cls: "is-neutral" };
       }
     });
@@ -880,6 +904,9 @@ function renderChooseGameBoard(container, state, phaseKey) {
   const choices = cr.choices || [];
   const initSec = cr.deadline ? Math.max(0, Math.ceil((cr.deadline - Date.now()) / 1000)) : 10;
   const laddersHtml = buildLaddersHtml(players, null, null, false);
+  const bonusBannerHtml = (cr.isBonusTurn && cr.bonusTurnNotice)
+    ? '<div class="bonus-turn-banner">' + escapeHtml(cr.bonusTurnNotice) + '</div>'
+    : "";
 
   if (useSideDock) {
     const cardsHtml = choices.map(id => {
@@ -896,6 +923,7 @@ function renderChooseGameBoard(container, state, phaseKey) {
         '<div class="board-main has-side-dock">' +
           '<div class="ladders-row" data-count="' + players.length + '">' + laddersHtml + '</div>' +
           '<div id="board-choose-dock" class="choose-side-dock">' +
+            bonusBannerHtml +
             '<div class="board-overlay-header" style="margin-bottom:6px;">' +
               '<span style="color:var(--accent-2);font-weight:700;font-size:0.85rem;">CHOIX DU MINI-JEU</span>' +
               '<span id="board-phase-timer" class="timer-pill board-timer-pill">' + initSec + ' s</span>' +
@@ -923,6 +951,7 @@ function renderChooseGameBoard(container, state, phaseKey) {
         '</div>' +
         '<div id="board-choose-dock" class="board-bottom-dock">' +
           '<div class="board-dock-info">' +
+            bonusBannerHtml +
             '<h2 class="board-dock-title">Tour de ' + escapeHtml(activeName) + ' — Choix du mini-jeu</h2>' +
             '<p class="board-dock-summary">En attente du choix sur le téléphone…</p>' +
           '</div>' +
@@ -937,6 +966,89 @@ function renderChooseGameBoard(container, state, phaseKey) {
   scheduleLadderLayout();
 }
 
+// --- 2b. ÉCRAN DES RÈGLES AVANT CHAQUE MINI-JEU (EXCLUSIVEMENT LANCÉ PAR LE JOUEUR ACTIF) ---
+
+function renderRulesBoard(container, state, phaseKey) {
+  const pub = state.pub;
+  const cr = pub.currentRound || {};
+  const renderKey = phaseKey + "_RULES";
+  if (renderKey === lastRenderedBoardKey && document.getElementById("tv-rules-card")) {
+    return;
+  }
+  lastRenderedBoardKey = renderKey;
+
+  const gid = Number(cr.gameId);
+  const meta = MINIGAME_LIST.find(x => x.id === gid) || { id: gid, name: cr.name || `Mini-jeu #${gid}`, thumb: "" };
+  const rules = MINIGAME_RULES[gid] || {
+    category: "Mini-jeu",
+    bg: "assets/minigames/bg-arcade-tv.webp",
+    goal: "Remporte la manche pour grimper sur ton échelle !",
+    how: ["Suis les indications affichées sur ton téléphone et sur la TV."],
+    scoring: "Les échelons sont distribués à la fin de la manche."
+  };
+  const active = pub.players && cr.activeUid ? pub.players[cr.activeUid] : null;
+  const activeName = active && active.pseudo ? active.pseudo : "le joueur actif";
+  const pawnRaw = active ? "./Party%20game%20assets/Pion-" + active.color + ".png" : "";
+  const pawnKey = pawnRaw ? "P:" + pawnRaw : "";
+  const pawnSprite = pawnRaw ? getTrimmedSprite(pawnRaw, false) : null;
+
+  const betPillHtml = cr.afterRulesPhase === "BETTING"
+    ? '<span class="rules-bet-pill">🎰 Paris ouverts juste après (5 s)</span>'
+    : "";
+
+  const howHtml = (rules.how || []).map(line => '<li>' + escapeHtml(line) + '</li>').join("");
+
+  const bonusNotices = [];
+  if (cr.isBonusTurn && cr.bonusTurnNotice) bonusNotices.push(cr.bonusTurnNotice);
+  if (active && active.doubleMise) bonusNotices.push("×2 Double Mise actif pour " + activeName + " (+1 sur un gain de rôle)");
+  if (active && active.shield) bonusNotices.push("🛡️ Bouclier actif pour " + activeName + " (absorbe le prochain recul)");
+
+  const bonusNoticeHtml = bonusNotices.length > 0
+    ? '<div class="rules-bonus-notice">' + bonusNotices.map(t => '<span>' + escapeHtml(t) + '</span>').join(" · ") + '</div>'
+    : "";
+
+  container.innerHTML =
+    '<div class="rules-tv-shell" style="background-image:url(\'' + rules.bg + '\');">' +
+      '<div id="tv-rules-card" class="rules-card-tv">' +
+        '<div class="rules-tv-head">' +
+          (meta.thumb
+            ? '<img class="rules-thumb-tv" src="assets/minigames/' + meta.thumb + '" alt="' + escapeHtml(meta.name) + '" onerror="this.style.opacity=0.25" />'
+            : "") +
+          '<div class="rules-head-meta">' +
+            '<div class="rules-badges-row">' +
+              '<span class="rules-cat-pill">📖 Règles · ' + escapeHtml(rules.category) + '</span>' +
+              betPillHtml +
+            '</div>' +
+            '<h1 class="rules-title-tv">' + escapeHtml(meta.name) + '</h1>' +
+            '<div class="rules-active-player">' +
+              (pawnSprite ? '<img data-trim-key="' + escapeHtml(pawnKey) + '" src="' + pawnSprite.url + '" alt="" />' : "") +
+              '<span>Joueur actif : ' + escapeHtml(activeName) + '</span>' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+        bonusNoticeHtml +
+        '<div class="rules-tv-grid">' +
+          '<div class="rules-box is-full">' +
+            '<div class="rules-box-label">Objectif</div>' +
+            '<p class="rules-box-text">' + escapeHtml(rules.goal) + '</p>' +
+          '</div>' +
+          '<div class="rules-box">' +
+            '<div class="rules-box-label">Comment jouer</div>' +
+            '<ul class="rules-list">' + howHtml + '</ul>' +
+          '</div>' +
+          '<div class="rules-box is-scoring">' +
+            '<div class="rules-box-label">Gains & pertes d\'échelons</div>' +
+            '<p class="rules-box-text">' + escapeHtml(rules.scoring) + '</p>' +
+          '</div>' +
+        '</div>' +
+        '<div class="rules-tv-footer">' +
+          '<span class="rules-wait-pill">⏳ En attente de ' + escapeHtml(activeName) + ' pour démarrer…</span>' +
+          '<span class="rules-host-hint">Seul le joueur actif peut lancer depuis son téléphone</span>' +
+        '</div>' +
+      '</div>' +
+    '</div>';
+}
+
 function renderResultBoard(container, state, phaseKey) {
   const pub = state.pub;
   const players = getOrderedPlayers(pub);
@@ -948,7 +1060,7 @@ function renderResultBoard(container, state, phaseKey) {
   lastRenderedBoardKey = renderKey;
 
   const cr = pub.currentRound || {};
-  const res = cr.result || { summary: "", deltas: {} };
+  const res = cr.result || { summary: "", deltas: {}, bonusEvents: [] };
   const map = pub.players || {};
 
   const rowsHtml = Object.entries(res.deltas || {}).map(([uid, d]) => {
@@ -959,8 +1071,9 @@ function renderResultBoard(container, state, phaseKey) {
     return '<span class="player-pill">' + escapeHtml(pseudo) + ': <strong style="color:' + col + '">' + sign + '</strong></span>';
   }).join("");
 
+  const eventsHtml = buildBonusEventsStripHtml(res.bonusEvents);
   const btnLabel = pub.testMode ? "🏠 Lobby" : "Suivant ➔";
-  const initSec = Math.ceil(RESULT_DISPLAY_MS / 1000);
+  const initSec = Math.ceil(currentResultWaitMs / 1000);
   const posMap = animHasTriggered ? animTargetPositions : animStartPositions;
   const laddersHtml = buildLaddersHtml(players, posMap, animDeltaBadges, animHasTriggered);
 
@@ -974,6 +1087,7 @@ function renderResultBoard(container, state, phaseKey) {
           '<h2 class="board-dock-title">' + escapeHtml(cr.name || "Résultat") + '</h2>' +
           '<p class="board-dock-summary">' + escapeHtml(res.summary || "") + '</p>' +
           '<div class="board-dock-deltas">' + rowsHtml + '</div>' +
+          eventsHtml +
         '</div>' +
         '<div class="board-dock-actions">' +
           '<span id="board-phase-timer" class="timer-pill board-timer-pill">' + initSec + ' s</span>' +
@@ -1023,6 +1137,13 @@ function renderWheelCardBoard(container, state, phaseKey) {
   const initSec = Math.max(0, Math.ceil(wheelRemainingMs / 1000));
   const laddersHtml = buildLaddersHtml(players, animStartPositions, null, false);
 
+  const wheelEventsBoxHtml = (Array.isArray(w.bonusEvents) && w.bonusEvents.length > 0)
+    ? '<div class="wheel-events-box">' +
+        '<div class="wheel-box-label">Bonus déclenché</div>' +
+        buildBonusEventsStripHtml(w.bonusEvents) +
+      '</div>'
+    : "";
+
   container.innerHTML =
     '<div class="board-stage">' +
       '<div class="board-main">' +
@@ -1047,6 +1168,7 @@ function renderWheelCardBoard(container, state, phaseKey) {
                   '<div class="wheel-box-label">Ce qui vient de se passer</div>' +
                   '<p class="wheel-detail-text">' + escapeHtml(w.detail || eff.desc || "") + '</p>' +
                 '</div>' +
+                wheelEventsBoxHtml +
                 '<div class="wheel-explain-box">' +
                   '<div class="wheel-box-label">Règle détaillée</div>' +
                   '<p class="wheel-explain-text">' + escapeHtml(details.rule) + '</p>' +
@@ -1117,6 +1239,7 @@ function renderWheelMoveBoard(container, state) {
   const players = getOrderedPlayers(pub);
   const posMap = animHasTriggered ? animTargetPositions : animStartPositions;
   const laddersHtml = buildLaddersHtml(players, posMap, animDeltaBadges, animHasTriggered);
+  const eventsHtml = buildBonusEventsStripHtml(w.bonusEvents);
   const btnLabel = pub.testMode ? "🏠 Lobby" : "Suivant ➔";
   const initSec = Math.ceil((wheelHasMovement ? WHEEL_MOVE_MS : WHEEL_BADGE_MS) / 1000);
 
@@ -1129,6 +1252,7 @@ function renderWheelMoveBoard(container, state) {
         '<div class="board-dock-info">' +
           '<h2 class="board-dock-title">' + typeMeta.label + ' — ' + escapeHtml(eff.label || "Effet appliqué") + '</h2>' +
           '<p class="board-dock-summary">' + escapeHtml(w.detail || eff.desc || "") + '</p>' +
+          eventsHtml +
         '</div>' +
         '<div class="board-dock-actions">' +
           '<span id="board-phase-timer" class="timer-pill board-timer-pill">' + initSec + ' s</span>' +
