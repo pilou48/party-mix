@@ -672,13 +672,22 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode, round
     gamePublic.phrase = randItem(CLAVIER_PHRASES);
     gamePublic.progress = { [activeUid]: 0, [duelist]: 0 };
     gamePublic.deadline = null;
-  } else if (gameId === 15) {
+} else if (gameId === 15) {
     const parts = [activeUid, ...Object.keys(roles).filter(u => roles[u] === "participant")];
-    const [minT, maxT] = parts.length === 2 ? [7, 15] : parts.length === 3 ? [9, 18] : [11, 22];
+    const [minT, maxT] = parts.length === 2 ? [8, 18] : parts.length === 3 ? [10, 22] : [12, 26];
+    gamePublic.step = "PLAY";
     gamePublic.participants = parts;
     gamePublic.holderIndex = 0;
     gamePublic.pumps = 0;
+    gamePublic.pumpsThisTurn = 0;
+    gamePublic.maxPumpsPerTurn = 3;
+    gamePublic.stage = 1;
     gamePublic.exploded = false;
+    gamePublic.explodedUid = null;
+    gamePublic.lockState = "PLAY";
+    gamePublic.turnDeadline = null;
+    gamePublic.explodeDeadline = null;
+    gamePublic.lastAction = null;
     gameSecret.threshold = randInt(minT, maxT);
   }
 
