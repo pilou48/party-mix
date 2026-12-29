@@ -213,7 +213,7 @@ export const MINIGAME_RULES = {
     ],
     scoring: "Premier à valider sans aucune erreur = +2 échelons. Parieurs (3+) : +1 / -1."
   },
-15: {
+  15: {
     category: "Survie",
     bg: "assets/minigames/bg-bomb-tv.webp",
     goal: "Pompe la bombe de 1 à 3 fois puis passe-la sans la faire exploser sur toi !",
@@ -225,6 +225,7 @@ export const MINIGAME_RULES = {
     ],
     scoring: "Victime : -2 si joueur actif, 0 sinon. Survivants : +2 si joueur actif, +1 sinon. Parieurs : +1 / -1."
   }
+};
 
 export function getRoleInfo(gameId, role, is2P) {
   switch (role) {
