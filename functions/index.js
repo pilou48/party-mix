@@ -1348,30 +1348,210 @@ exports.submitAction = onCall(async (req) => {
     }
   }
 
-  // JEU #15 : LA BOMBE
+// JEU #15 : LA BOMBE (1 à 3 pompages + passage + phase EXPLODED 3,2 s)
   if (gid === 15) {
-    const parts = cr.game.participants || [];
-    const holderUid = parts[cr.game.holderIndex || 0];
-    if (type === "PUMP" && uid === holderUid) {
-      const pumps = (cr.game.pumps || 0) + 1;
-      const threshold = (sec.game && sec.game.threshold) || 10;
-      if (pumps >= threshold) {
-        await ref.child("public/currentRound/game").update({ pumps, exploded: true });
-        const scores = {};
-        for (const p of parts) {
-          if (p === holderUid) {
-            scores[p] = (p === cr.activeUid) ? -2 : 0;
-          } else {
-            scores[p] = (p === cr.activeUid) ? 2 : 1;
-          }
-        }
-        return await concludeRound(roomId, scores, holderUid, `BOUM ! La bombe explose sur ${pub.players[holderUid].pseudo} !`);
+    const g = cr.game || {};
+    const lockRef = ref.child("public/currentRound/game/lockState");
+
+    if (type === "PUMP") {
+      if (g.step !== "PLAY") return { ok: false, reason: "NOT_PLAYING" };
+      const tx = await lockRef.transaction((cur) => {
+        if (cur === null) return null;
+        if (cur !== "PLAY") return;
+        return "LOCKED";
+      }, undefined, false);
+      if (!tx.committed || tx.snapshot.val() !== "LOCKED") {
+        return { ok: false, reason: "BUSY" };
       }
-      await ref.child("public/currentRound/game").update({
-        pumps,
-        holderIndex: (cr.game.holderIndex + 1) % parts.length
-      });
-      return { ok: true, exploded: false };
+
+      try {
+        const [gSnap, thSnap] = await Promise.all([
+          ref.child("public/currentRound/game").get(),
+          ref.child("secrets/round/game/threshold").get()
+        ]);
+        const freshG = gSnap.val() || {};
+        const parts = Array.isArray(freshG.participants) ? freshG.participants : [];
+        const hIdx = Number(freshG.holderIndex || 0);
+        const holderUid = parts[hIdx];
+        const maxPerTurn = Number(freshG.maxPumpsPerTurn || 3);
+
+        if (freshG.step !== "PLAY" || holderUid !== uid || Number(freshG.pumpsThisTurn || 0) >= maxPerTurn) {
+          if (freshG.step === "PLAY") await lockRef.set("PLAY");
+          return { ok: false, reason: "NOT_ALLOWED" };
+        }
+
+        const newPumps = Number(freshG.pumps || 0) + 1;
+        const newTurnPumps = Number(freshG.pumpsThisTurn || 0) + 1;
+        const threshold = Number(thSnap.val() || 10);
+        const now = Date.now();
+        const pseudo = (pub.players[uid] && pub.players[uid].pseudo) || "Joueur";
+
+        if (newPumps >= threshold) {
+          await ref.child("public/currentRound/game").update({
+            step: "EXPLODED",
+            pumps: newPumps,
+            pumpsThisTurn: newTurnPumps,
+            stage: 4,
+            exploded: true,
+            explodedUid: holderUid,
+            lockState: "EXPLODED",
+            turnDeadline: null,
+            explodeDeadline: now + 3200,
+            lastAction: { type: "EXPLODE", by: pseudo, uid: holderUid, count: newTurnPumps, at: now }
+          });
+          return { ok: true, exploded: true, pumps: newPumps };
+        }
+
+        const ratio = newPumps / threshold;
+        const stage = ratio >= 0.72 ? 3 : ratio >= 0.38 ? 2 : 1;
+        const autoPass = newTurnPumps >= maxPerTurn;
+        const nextIdx = autoPass ? (hIdx + 1) % parts.length : hIdx;
+
+        await ref.child("public/currentRound/game").update({
+          pumps: newPumps,
+          pumpsThisTurn: autoPass ? 0 : newTurnPumps,
+          holderIndex: nextIdx,
+          stage,
+          lockState: "PLAY",
+          turnDeadline: now + 10000,
+          lastAction: {
+            type: autoPass ? "AUTO_PASS" : "PUMP",
+            by: pseudo,
+            uid: holderUid,
+            count: newTurnPumps,
+            at: now
+          }
+        });
+        return { ok: true, exploded: false, passed: autoPass, pumps: newPumps, pumpsThisTurn: autoPass ? 0 : newTurnPumps };
+      } catch (err) {
+        await lockRef.set("PLAY").catch(() => {});
+        throw err;
+      }
+    }
+
+    if (type === "PASS") {
+      if (g.step !== "PLAY") return { ok: false, reason: "NOT_PLAYING" };
+      const tx = await lockRef.transaction((cur) => {
+        if (cur === null) return null;
+        if (cur !== "PLAY") return;
+        return "LOCKED";
+      }, undefined, false);
+      if (!tx.committed || tx.snapshot.val() !== "LOCKED") {
+        return { ok: false, reason: "BUSY" };
+      }
+
+      try {
+        const gSnap = await ref.child("public/currentRound/game").get();
+        const freshG = gSnap.val() || {};
+        const parts = Array.isArray(freshG.participants) ? freshG.participants : [];
+        const hIdx = Number(freshG.holderIndex || 0);
+        const holderUid = parts[hIdx];
+        const doneThisTurn = Number(freshG.pumpsThisTurn || 0);
+
+        if (freshG.step !== "PLAY" || holderUid !== uid || doneThisTurn < 1) {
+          if (freshG.step === "PLAY") await lockRef.set("PLAY");
+          return { ok: false, reason: "NEED_ONE_PUMP" };
+        }
+
+        const now = Date.now();
+        const pseudo = (pub.players[uid] && pub.players[uid].pseudo) || "Joueur";
+        const nextIdx = (hIdx + 1) % parts.length;
+
+        await ref.child("public/currentRound/game").update({
+          holderIndex: nextIdx,
+          pumpsThisTurn: 0,
+          lockState: "PLAY",
+          turnDeadline: now + 10000,
+          lastAction: { type: "PASS", by: pseudo, uid: holderUid, count: doneThisTurn, at: now }
+        });
+        return { ok: true, passed: true };
+      } catch (err) {
+        await lockRef.set("PLAY").catch(() => {});
+        throw err;
+      }
+    }
+
+    if (type === "TIMEOUT_TURN" && uid === pub.hostUid && g.step === "PLAY") {
+      if (Date.now() < Number(g.turnDeadline || 0) - 300) {
+        return { ok: false, reason: "NOT_EXPIRED" };
+      }
+      const tx = await lockRef.transaction((cur) => {
+        if (cur === null) return null;
+        if (cur !== "PLAY") return;
+        return "LOCKED";
+      }, undefined, false);
+      if (!tx.committed || tx.snapshot.val() !== "LOCKED") {
+        return { ok: true, busy: true };
+      }
+
+      try {
+        const [gSnap, thSnap] = await Promise.all([
+          ref.child("public/currentRound/game").get(),
+          ref.child("secrets/round/game/threshold").get()
+        ]);
+        const freshG = gSnap.val() || {};
+        const now = Date.now();
+        if (freshG.step !== "PLAY" || now < Number(freshG.turnDeadline || 0) - 300) {
+          if (freshG.step === "PLAY") await lockRef.set("PLAY");
+          return { ok: false, reason: "NOT_EXPIRED" };
+        }
+
+        const parts = Array.isArray(freshG.participants) ? freshG.participants : [];
+        const hIdx = Number(freshG.holderIndex || 0);
+        const holderUid = parts[hIdx];
+        const pseudo = (pub.players[holderUid] && pub.players[holderUid].pseudo) || "Joueur";
+        const doneThisTurn = Number(freshG.pumpsThisTurn || 0);
+        const nextIdx = (hIdx + 1) % parts.length;
+
+        if (doneThisTurn >= 1) {
+          await ref.child("public/currentRound/game").update({
+            holderIndex: nextIdx,
+            pumpsThisTurn: 0,
+            lockState: "PLAY",
+            turnDeadline: now + 10000,
+            lastAction: { type: "TIMEOUT_PASS", by: pseudo, uid: holderUid, count: doneThisTurn, at: now }
+          });
+          return { ok: true, passed: true };
+        }
+
+        const newPumps = Number(freshG.pumps || 0) + 1;
+        const threshold = Number(thSnap.val() || 10);
+        if (newPumps >= threshold) {
+          await ref.child("public/currentRound/game").update({
+            step: "EXPLODED",
+            pumps: newPumps,
+            pumpsThisTurn: 1,
+            stage: 4,
+            exploded: true,
+            explodedUid: holderUid,
+            lockState: "EXPLODED",
+            turnDeadline: null,
+            explodeDeadline: now + 3200,
+            lastAction: { type: "EXPLODE", by: pseudo, uid: holderUid, count: 1, at: now }
+          });
+          return { ok: true, exploded: true };
+        }
+
+        const ratio = newPumps / threshold;
+        const stage = ratio >= 0.72 ? 3 : ratio >= 0.38 ? 2 : 1;
+        await ref.child("public/currentRound/game").update({
+          pumps: newPumps,
+          pumpsThisTurn: 0,
+          holderIndex: nextIdx,
+          stage,
+          lockState: "PLAY",
+          turnDeadline: now + 10000,
+          lastAction: { type: "TIMEOUT_PUMP", by: pseudo, uid: holderUid, count: 1, at: now }
+        });
+        return { ok: true, exploded: false, passed: true };
+      } catch (err) {
+        await lockRef.set("PLAY").catch(() => {});
+        throw err;
+      }
+    }
+
+    if (type === "FINISH_EXPLOSION" && g.step === "EXPLODED" && (uid === pub.hostUid || uid === cr.activeUid)) {
+      return await finishBombExplosion(roomId);
     }
   }
 
