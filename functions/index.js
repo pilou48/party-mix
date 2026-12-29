@@ -1608,6 +1608,19 @@ exports.advancePhase = onCall(async (req) => {
       }
       return await finishSolo(roomId, false, "Temps écoulé !");
     }
+    if (gid === 5) {
+      if (pub.currentRound.game && pub.currentRound.game.step === "REVEAL") {
+        return await finishMemoryReveal(roomId);
+      }
+      return await finishSolo(roomId, false, "Temps écoulé !");
+    }                                                          // ← ligne 1610
+    if (gid === 15) {                                          // ← à coller ici
+      if (pub.currentRound.game && pub.currentRound.game.step === "EXPLODED") {
+        return await finishBombExplosion(roomId);
+      }
+      return await concludeRound(roomId, {}, "TIMEOUT", "Temps écoulé !");
+    }
+    if ([3, 6, 7, 8, 9].includes(gid)) return await finishSolo(roomId, false, "Temps écoulé !"); // ← ligne 1611
     if ([3, 6, 7, 8, 9].includes(gid)) return await finishSolo(roomId, false, "Temps écoulé !");
     return await concludeRound(roomId, {}, "TIMEOUT", "Temps écoulé !");
   }
