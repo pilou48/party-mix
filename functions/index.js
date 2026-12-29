@@ -1,7 +1,7 @@
 /**
- * SBEUL PARTY v2.8 — Backend Autoritaire (Firebase Cloud Functions v2 + RTDB)
+ * SBEUL PARTY v2.9 — Backend Autoritaire (Firebase Cloud Functions v2 + RTDB)
  * Namespace dédié : /party-game-room/{roomId}
- * Ajouts : Phase RULES (joueur actif uniquement) + événements bonusEvents
+ * Inclus : Phase RULES (joueur actif), bonusEvents et #15 La Bombe (1-3 pompages + EXPLODED)
  */
 
 const { onCall, HttpsError } = require("firebase-functions/v2/https");
@@ -672,7 +672,7 @@ async function prepareMinigameRound(roomId, activeUid, gameId, isTestMode, round
     gamePublic.phrase = randItem(CLAVIER_PHRASES);
     gamePublic.progress = { [activeUid]: 0, [duelist]: 0 };
     gamePublic.deadline = null;
-} else if (gameId === 15) {
+  } else if (gameId === 15) {
     const parts = [activeUid, ...Object.keys(roles).filter(u => roles[u] === "participant")];
     const [minT, maxT] = parts.length === 2 ? [8, 18] : parts.length === 3 ? [10, 22] : [12, 26];
     gamePublic.step = "PLAY";
@@ -753,7 +753,6 @@ exports.placeBet = onCall(async (req) => {
 
   return { ok: true };
 });
-
 // --- 5. ACTIONS DES 15 MINI-JEUX ---
 
 exports.submitAction = onCall(async (req) => {
@@ -1348,7 +1347,7 @@ exports.submitAction = onCall(async (req) => {
     }
   }
 
-// JEU #15 : LA BOMBE (1 à 3 pompages + passage + phase EXPLODED 3,2 s)
+  // JEU #15 : LA BOMBE (1 à 3 pompages + passage + phase EXPLODED 3,2 s)
   if (gid === 15) {
     const g = cr.game || {};
     const lockRef = ref.child("public/currentRound/game/lockState");
@@ -1608,19 +1607,12 @@ exports.advancePhase = onCall(async (req) => {
       }
       return await finishSolo(roomId, false, "Temps écoulé !");
     }
-    if (gid === 5) {
-      if (pub.currentRound.game && pub.currentRound.game.step === "REVEAL") {
-        return await finishMemoryReveal(roomId);
-      }
-      return await finishSolo(roomId, false, "Temps écoulé !");
-    }                                                          // ← ligne 1610
-    if (gid === 15) {                                          // ← à coller ici
+    if (gid === 15) {
       if (pub.currentRound.game && pub.currentRound.game.step === "EXPLODED") {
         return await finishBombExplosion(roomId);
       }
       return await concludeRound(roomId, {}, "TIMEOUT", "Temps écoulé !");
     }
-    if ([3, 6, 7, 8, 9].includes(gid)) return await finishSolo(roomId, false, "Temps écoulé !"); // ← ligne 1611
     if ([3, 6, 7, 8, 9].includes(gid)) return await finishSolo(roomId, false, "Temps écoulé !");
     return await concludeRound(roomId, {}, "TIMEOUT", "Temps écoulé !");
   }
@@ -2142,6 +2134,52 @@ async function finishReflex(roomId, success, summary) {
     if (trapperUid) scores[trapperUid] = 1;
   }
   return await concludeRound(roomId, scores, success ? "SUCCESS" : "FAIL", summary);
+}
+
+async function finishBombExplosion(roomId) {
+  const ref = getRoomRef(roomId);
+  const stepRef = ref.child("public/currentRound/game/step");
+  const tx = await stepRef.transaction((cur) => {
+    if (cur === null) return null;
+    if (cur !== "EXPLODED") return;
+    return "FINISHING";
+  }, undefined, false);
+
+  if (!tx.committed || tx.snapshot.val() !== "FINISHING") {
+    return { ok: true, alreadyFinishing: true };
+  }
+
+  try {
+    const room = await loadRoom(roomId);
+    const pub = room.public;
+    const cr = pub && pub.currentRound;
+    if (!cr || cr.gameId !== 15 || pub.phase !== "PLAYING") {
+      return { ok: true, alreadyFinished: true };
+    }
+
+    const g = cr.game || {};
+    const parts = Array.isArray(g.participants) ? g.participants : [];
+    const victimUid = g.explodedUid || parts[g.holderIndex || 0];
+    const victimPseudo = (pub.players[victimUid] && pub.players[victimUid].pseudo) || "Joueur";
+
+    const scores = {};
+    for (const p of parts) {
+      if (p === victimUid) {
+        scores[p] = (p === cr.activeUid) ? -2 : 0;
+      } else {
+        scores[p] = (p === cr.activeUid) ? 2 : 1;
+      }
+    }
+    return await concludeRound(
+      roomId,
+      scores,
+      victimUid,
+      `BOUM ! La bombe explose sur ${victimPseudo} après ${g.pumps || 0} pompage${(g.pumps || 0) > 1 ? "s" : ""} !`
+    );
+  } catch (err) {
+    await stepRef.set("EXPLODED").catch(() => {});
+    throw err;
+  }
 }
 
 async function concludeRound(roomId, roleScores, outcome, summary) {
