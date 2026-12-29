@@ -237,6 +237,8 @@ function buildGameTimerUpdates(cr, targetPhase, now) {
     }
   } else if (gid === 14) {
     updates["public/currentRound/game/deadline"] = now + 35000;
+  } else if (gid === 15) {
+    updates["public/currentRound/game/turnDeadline"] = now + 10000;
   }
 
   return updates;
