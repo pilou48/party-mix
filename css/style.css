@@ -1712,3 +1712,169 @@ canvas.game-canvas {
   .rules-card-tv { padding: 14px 20px; gap: 10px; }
   .rules-thumb-tv { width: clamp(80px, 14vh, 112px); height: clamp(80px, 14vh, 112px); }
 }
+/* --- #15 LA BOMBE (TV + MOBILE) --- */
+.bomb-participants-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  margin: 10px auto 14px;
+}
+
+.bomb-player-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.8);
+  border: 2px solid rgba(255, 255, 255, 0.18);
+  font-family: var(--font-title);
+  font-size: 0.96rem;
+  color: #e2e8f0;
+  transition: transform 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.bomb-player-pill img {
+  width: 26px;
+  height: 26px;
+  object-fit: contain;
+}
+
+.bomb-player-pill.is-holder {
+  border-color: var(--accent);
+  background: rgba(255, 159, 28, 0.22);
+  color: #fef08a;
+  transform: scale(1.07);
+  box-shadow: 0 0 18px rgba(255, 159, 28, 0.55);
+}
+
+.bomb-player-pill.is-victim {
+  border-color: var(--danger);
+  background: rgba(255, 77, 109, 0.28);
+  color: #ffe4e6;
+  transform: scale(1.08);
+  box-shadow: 0 0 22px rgba(255, 77, 109, 0.75);
+}
+
+.bomb-stage-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin: 8px auto 12px;
+  min-height: clamp(170px, 32vh, 270px);
+}
+
+.bomb-sprite {
+  width: clamp(160px, 30vh, 250px);
+  height: clamp(160px, 30vh, 250px);
+  object-fit: contain;
+  display: block;
+  filter: drop-shadow(0 12px 24px rgba(0, 0, 0, 0.6));
+  transition: transform 0.18s ease;
+}
+
+.bomb-sprite.stage-1 { animation: bombPulseSlow 1.4s ease-in-out infinite; }
+.bomb-sprite.stage-2 { animation: bombPulseMed 0.75s ease-in-out infinite; }
+.bomb-sprite.stage-3 { animation: bombPulseFast 0.34s linear infinite; }
+.bomb-sprite.stage-explode { animation: bombBoomPop 0.45s cubic-bezier(0.22, 1, 0.36, 1) forwards; }
+
+@keyframes bombPulseSlow {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.05); }
+}
+@keyframes bombPulseMed {
+  0%, 100% { transform: scale(1) rotate(-1.5deg); }
+  50% { transform: scale(1.09) rotate(1.5deg); }
+}
+@keyframes bombPulseFast {
+  0%, 100% { transform: scale(1.03) translate(-2px, 0); }
+  50% { transform: scale(1.13) translate(2px, -2px); }
+}
+@keyframes bombBoomPop {
+  0% { transform: scale(0.5); opacity: 0.4; }
+  65% { transform: scale(1.18); opacity: 1; }
+  100% { transform: scale(1.06); opacity: 1; }
+}
+
+.bomb-panel-exploded {
+  border-color: var(--danger) !important;
+  box-shadow: 0 0 40px rgba(255, 77, 109, 0.8) !important;
+}
+
+.bomb-turn-pips {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin: 4px auto 8px;
+}
+
+.bomb-pip {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  border: 2px solid rgba(255, 255, 255, 0.3);
+  transition: transform 0.18s ease, background 0.18s ease, border-color 0.18s ease;
+}
+
+.bomb-pip.is-filled {
+  background: var(--accent);
+  border-color: #fef08a;
+  transform: scale(1.15);
+  box-shadow: 0 0 12px rgba(255, 159, 28, 0.7);
+}
+
+.bomb-last-action {
+  display: inline-block;
+  margin: 6px auto 0;
+  padding: 5px 14px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  font-size: 0.92rem;
+  color: #e2e8f0;
+}
+
+.bomb-pump-btn {
+  position: relative;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: min(210px, 58vw);
+  min-height: min(210px, 58vw);
+  margin: 6px auto;
+  padding: 10px;
+  border: none;
+  border-radius: 24px;
+  background: transparent;
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  transition: transform 0.1s ease, opacity 0.15s ease;
+}
+
+.bomb-pump-btn:active:not(:disabled) { transform: scale(0.92); }
+.bomb-pump-btn:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.bomb-pump-btn img {
+  width: 100%;
+  max-width: 190px;
+  height: auto;
+  object-fit: contain;
+  pointer-events: none;
+  -webkit-user-drag: none;
+  filter: drop-shadow(0 8px 18px rgba(0, 0, 0, 0.55));
+}
+
+.bomb-pass-btn {
+  width: 100%;
+  margin-top: 8px;
+  padding: 15px 18px;
+  font-size: 1.15rem;
+}
